@@ -247,9 +247,95 @@
     });
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', mountServerBar);
-  } else {
+  // Keep controller & keyboard focus locked inside the game stream on iPad Safari
+  function setupStreamControllerSafeguards() {
+    if (!/\/stream\.html$/i.test(window.location.pathname)) {
+      return;
+    }
+
+    function isInteractiveControlFocused() {
+      var el = document.activeElement;
+      if (!el) return false;
+      var tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      var modal = document.getElementById('modal-overlay');
+      if (modal && !modal.classList.contains('modal-disabled')) return true;
+      var sidebar = document.getElementById('sidebar-root');
+      if (sidebar && sidebar.classList.contains('sidebar-show') && sidebar.contains(el)) return true;
+      return false;
+    }
+
+    function keepFocusInGame() {
+      if (isInteractiveControlFocused()) return;
+      var inputEl = document.getElementById('input');
+      if (inputEl && document.activeElement !== inputEl) {
+        try {
+          inputEl.focus({ preventScroll: true });
+        } catch (e) {}
+      }
+    }
+
+    // Prevent browser tab switching / back shortcuts when streaming
+    window.addEventListener(
+      'keydown',
+      function (e) {
+        if (isInteractiveControlFocused()) return;
+        if (
+          e.key === 'Tab' ||
+          ((e.metaKey || e.ctrlKey) && (e.key === '[' || e.key === ']' || e.key === 'Tab' || e.key === 'w')) ||
+          (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          keepFocusInGame();
+        }
+      },
+      true
+    );
+
+    // Return focus to game canvas immediately after clicking sidebar or stream buttons
+    document.addEventListener(
+      'pointerup',
+      function () {
+        setTimeout(keepFocusInGame, 50);
+      },
+      true
+    );
+
+    window.addEventListener('gamepadconnected', keepFocusInGame);
+    setInterval(keepFocusInGame, 1000);
+
+    // Non-intrusive 5-second tip if opened in multi-tab Safari instead of Standalone PWA / Fullscreen
+    var isStandalonePwa =
+      window.navigator.standalone === true ||
+      (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+    var isIPad = /iPad|Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1;
+    if (isIPad && !isStandalonePwa) {
+      var tip = document.createElement('div');
+      tip.textContent = 'Tip: Open from Home Screen App (Share -> Add to Home Screen) so L1/R1 never switch Safari tabs.';
+      tip.style.cssText =
+        'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:99998;max-width:92vw;' +
+        'padding:8px 14px;border-radius:999px;background:rgba(15,23,42,0.88);border:1px solid rgba(56,189,248,0.45);' +
+        'color:#e2e8f0;font:500 12px/1.3 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;' +
+        'pointer-events:none;transition:opacity 0.5s ease;';
+      document.body.appendChild(tip);
+      setTimeout(function () {
+        tip.style.opacity = '0';
+        setTimeout(function () {
+          if (tip.parentNode) tip.parentNode.removeChild(tip);
+        }, 600);
+      }, 5000);
+    }
+  }
+
+  function onDomReady() {
     mountServerBar();
+    setupStreamControllerSafeguards();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', onDomReady);
+  } else {
+    onDomReady();
   }
 })();

@@ -1,0 +1,17 @@
+# Secrets, certs, auth stores, logs, and downloaded binaries (NEVER push to public GitHub)
+tools/cloudflared.exe
+tools/*.log
+tools/github-pages-url.txt
+installers/
+
+sunshine/Sunshine/
+sunshine/config/credentials/
+sunshine/config/sunshine_state.json
+sunshine/config/sunshine_creds.json
+sunshine/config/*.log
+
+moonlight-web/
+server/data.json
+*.pem
+*.key
+*.log

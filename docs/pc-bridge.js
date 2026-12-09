@@ -170,12 +170,15 @@
   window.WebSocket = BridgedWebSocket;
 
   var SITE_SETTINGS_KEY = 'pc_stream_site_settings';
+  var CTRL_LOG_KEY = 'pc_stream_ctrl_logs';
+  var MAX_CTRL_LOGS = 200;
   var ML_SETTINGS_KEY = 'mlSettings';
   var DEFAULT_SITE_SETTINGS = {
     fullscreenMode: 'element', // 'element' (document.documentElement) | 'video' (iPad native <video>)
     psCombo: 'share_options',  // 'share_options' | 'l3_r3' | 'both' | 'off'
     showFloatingHud: true,
     preventTabShortcuts: true,
+    recordControllerLogs: true,
   };
   var isStreamPage = /\/stream\.html$/i.test(window.location.pathname);
   var origGetGamepads =
@@ -183,6 +186,146 @@
       ? navigator.getGamepads.bind(navigator)
       : null;
   var virtualPsPulseUntil = 0;
+
+  var PAD_BTN_NAMES = [
+    'Cross/A', 'Circle/B', 'Square/X', 'Triangle/Y',
+    'L1', 'R1', 'L2', 'R2',
+    'Share', 'Options', 'L3', 'R3',
+    'Up', 'Down', 'Left', 'Right',
+    'PS/Guide', 'Touchpad'
+  ];
+  var ctrlLogs = (function () {
+    try {
+      var raw = typeof sessionStorage !== 'undefined' && sessionStorage.getItem(CTRL_LOG_KEY);
+      if (raw) {
+        var arr = JSON.parse(raw);
+        if (Array.isArray(arr)) return arr.slice(-MAX_CTRL_LOGS);
+      }
+    } catch (e) {}
+    return [];
+  })();
+  var ctrlLogsVersion = 1;
+  var ctrlLogFlushTimer = 0;
+  var prevPadStates = {};
+
+  function describeActiveEl() {
+    var el = document.activeElement;
+    if (!el) return 'none';
+    var desc = (el.tagName || 'EL').toLowerCase();
+    if (el.id) desc += '#' + el.id;
+    return desc;
+  }
+
+  function flushCtrlLogsNow() {
+    if (ctrlLogFlushTimer) {
+      clearTimeout(ctrlLogFlushTimer);
+      ctrlLogFlushTimer = 0;
+    }
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(CTRL_LOG_KEY, JSON.stringify(ctrlLogs));
+      }
+    } catch (e) {}
+  }
+
+  function scheduleCtrlLogFlush() {
+    if (ctrlLogFlushTimer) return;
+    ctrlLogFlushTimer = setTimeout(flushCtrlLogsNow, 350);
+  }
+
+  function appendCtrlLog(cat, msg) {
+    if (!cachedSiteSettings.recordControllerLogs) return;
+    var ts = new Date().toISOString().slice(11, 23);
+    ctrlLogs.push('[' + ts + '] [' + cat + '] ' + msg);
+    if (ctrlLogs.length > MAX_CTRL_LOGS) {
+      ctrlLogs.splice(0, ctrlLogs.length - MAX_CTRL_LOGS);
+    }
+    ctrlLogsVersion++;
+    scheduleCtrlLogFlush();
+  }
+
+  function clearCtrlLogs() {
+    ctrlLogs = [];
+    ctrlLogsVersion++;
+    flushCtrlLogsNow();
+  }
+
+  function formatCtrlLogExport() {
+    var padsDesc = 'none';
+    if (origGetGamepads) {
+      try {
+        var list = origGetGamepads();
+        var names = [];
+        for (var i = 0; list && i < list.length; i++) {
+          if (list[i]) names.push('#' + list[i].index + ' ' + list[i].id + ' (mapping:' + (list[i].mapping || 'none') + ')');
+        }
+        if (names.length) padsDesc = names.join('; ');
+      } catch (e) {}
+    }
+    var header = [
+      '=== PC Game Stream Controller Diagnostic Logs ===',
+      'Page: ' + window.location.href,
+      'UA: ' + navigator.userAgent + ' | touchPts=' + navigator.maxTouchPoints + ' | standalone=' + Boolean(window.navigator.standalone),
+      'Settings: fsMode=' + cachedSiteSettings.fullscreenMode + ' forceVideo=' + readMlForceVideoRenderer() +
+        ' psCombo=' + cachedSiteSettings.psCombo + ' focusLock=' + cachedSiteSettings.preventTabShortcuts,
+      'ActiveGamepads: ' + padsDesc,
+      'Events (' + ctrlLogs.length + '):',
+    ];
+    return header.concat(ctrlLogs.length ? ctrlLogs : ['(no events recorded yet)']).join('\n');
+  }
+
+  function inspectGamepadsAndLog(list) {
+    if (!cachedSiteSettings.recordControllerLogs || !list) return;
+    for (var i = 0; i < list.length; i++) {
+      var gp = list[i];
+      if (!gp) {
+        if (prevPadStates[i]) {
+          appendCtrlLog('PAD', 'slot #' + i + ' cleared (' + prevPadStates[i].id + ')');
+          delete prevPadStates[i];
+        }
+        continue;
+      }
+      var st = prevPadStates[gp.index];
+      if (!st || st.id !== gp.id) {
+        st = { id: gp.id, pressed: [], trig6Bucket: 0, trig7Bucket: 0 };
+        prevPadStates[gp.index] = st;
+        appendCtrlLog(
+          'PAD_SEEN',
+          '#' + gp.index + ' "' + gp.id + '" mapping=' + (gp.mapping || 'none') +
+            ' btns=' + (gp.buttons ? gp.buttons.length : 0) + ' axes=' + (gp.axes ? gp.axes.length : 0)
+        );
+      }
+      var btns = gp.buttons || [];
+      var maxB = Math.min(btns.length, 20);
+      for (var b = 0; b < maxB; b++) {
+        var btn = btns[b];
+        var isDown = Boolean(btn && (btn.pressed || btn.value > 0.15));
+        var wasDown = Boolean(st.pressed[b]);
+        if (isDown !== wasDown) {
+          st.pressed[b] = isDown;
+          var bName = PAD_BTN_NAMES[b] || ('Btn' + b);
+          var valStr = btn && typeof btn.value === 'number' ? btn.value.toFixed(2) : (isDown ? '1.00' : '0.00');
+          appendCtrlLog(
+            'BTN',
+            '#' + gp.index + ' ' + bName + '(' + b + ') ' + (isDown ? 'DOWN' : 'UP') +
+              ' val=' + valStr + ' active=' + describeActiveEl() +
+              ' focus=' + (typeof document.hasFocus === 'function' ? document.hasFocus() : '?') +
+              ' fs=' + (isAnyFullscreenActive() ? '1' : '0')
+          );
+        } else if (b === 6 || b === 7) {
+          var v = btn && typeof btn.value === 'number' ? btn.value : 0;
+          var bucket = v <= 0.05 ? 0 : Math.ceil(v * 4);
+          var prevBucket = b === 6 ? st.trig6Bucket : st.trig7Bucket;
+          if (bucket !== prevBucket) {
+            if (b === 6) st.trig6Bucket = bucket; else st.trig7Bucket = bucket;
+            if (bucket > 0) {
+              appendCtrlLog('ANALOG', '#' + gp.index + ' ' + PAD_BTN_NAMES[b] + '(' + b + ') val=' + v.toFixed(2));
+            }
+          }
+        }
+      }
+    }
+  }
 
   function loadSiteSettings() {
     var out = Object.assign({}, DEFAULT_SITE_SETTINGS);
@@ -204,18 +347,22 @@
           }
           if (typeof parsed.showFloatingHud === 'boolean') out.showFloatingHud = parsed.showFloatingHud;
           if (typeof parsed.preventTabShortcuts === 'boolean') out.preventTabShortcuts = parsed.preventTabShortcuts;
+          if (typeof parsed.recordControllerLogs === 'boolean') out.recordControllerLogs = parsed.recordControllerLogs;
         }
       }
     } catch (e) {}
     return out;
   }
 
+  var cachedSiteSettings = loadSiteSettings();
+
   function saveSiteSettings(next) {
+    cachedSiteSettings = Object.assign({}, DEFAULT_SITE_SETTINGS, next);
     try {
-      localStorage.setItem(SITE_SETTINGS_KEY, JSON.stringify(next));
+      localStorage.setItem(SITE_SETTINGS_KEY, JSON.stringify(cachedSiteSettings));
     } catch (e) {}
-    syncMlVideoRendererPreference(next.fullscreenMode === 'video');
-    document.dispatchEvent(new CustomEvent('pc-site-settings-changed', { detail: next }));
+    syncMlVideoRendererPreference(cachedSiteSettings.fullscreenMode === 'video');
+    document.dispatchEvent(new CustomEvent('pc-site-settings-changed', { detail: cachedSiteSettings }));
   }
 
   function readMlForceVideoRenderer() {
@@ -314,6 +461,7 @@
     var mode = preferredMode || loadSiteSettings().fullscreenMode;
     if (insideSiteFullscreenCall) return Promise.resolve();
     insideSiteFullscreenCall = true;
+    appendCtrlLog('FS', 'enterSiteFullscreen mode=' + mode);
     try {
       if (mode === 'video') {
         var videoEl = document.querySelector('video.video-stream, video');
@@ -321,9 +469,12 @@
           try {
             videoEl.webkitEnterFullscreen();
             return Promise.resolve();
-          } catch (e) {}
+          } catch (e) {
+            appendCtrlLog('FS_ERR', 'video.webkitEnterFullscreen threw: ' + (e && e.message ? e.message : e));
+          }
         }
         syncMlVideoRendererPreference(true);
+        appendCtrlLog('FS', 'no <video> yet, enabled forceVideoElementRenderer & fell back to element fullscreen');
         showBriefNotice(
           'Native Video Fullscreen enabled for next stream — using standard full screen for now (reconnect stream once for <video> player).',
           5200
@@ -336,6 +487,7 @@
   }
 
   function exitSiteFullscreen() {
+    appendCtrlLog('FS', 'exitSiteFullscreen');
     document.documentElement.classList.remove('pc-css-fullscreen');
     var videoEl = document.querySelector('video.video-stream, video');
     if (isVideoFullscreenActive(videoEl) && typeof videoEl.webkitExitFullscreen === 'function') {
@@ -430,6 +582,9 @@
       '#pc-site-settings-dialog .pc-diag-grid { display:flex; flex-wrap:wrap; gap:6px; }' +
       '#pc-site-settings-dialog .pc-pad-chip { padding:4px 8px; border-radius:7px; font-size:11px; font-weight:600; background:rgba(15,23,42,0.8); border:1px solid rgba(148,163,184,0.25); color:#94a3b8; }' +
       '#pc-site-settings-dialog .pc-pad-chip.active { background:rgba(34,197,94,0.25); border-color:#22c55e; color:#dcfce7; }' +
+      '#pc-log-view { margin:0; padding:8px; max-height:150px; overflow:auto; border-radius:8px; background:#020617; ' +
+      'border:1px solid rgba(148,163,184,0.22); color:#cbd5e1; font:11px/1.38 ui-monospace,SFMono-Regular,Menlo,monospace; ' +
+      'white-space:pre-wrap; word-break:break-word; -webkit-user-select:text; user-select:text; }' +
       '#pc-stream-hud { position:fixed; top:10px; right:10px; z-index:99997; display:flex; align-items:center; gap:6px; }' +
       '#pc-stream-hud button { padding:7px 11px; border-radius:999px; background:rgba(15,23,42,0.78); border:1px solid rgba(148,163,184,0.36); color:#f8fafc; ' +
       'font:600 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; backdrop-filter:blur(8px); cursor:pointer; touch-action:manipulation; }' +
@@ -536,6 +691,21 @@
           '<div class="pc-diag-grid" id="pc-diag-chips"></div>' +
           '<div id="pc-diag-axes" style="font-size:11px;color:#94a3b8"></div>' +
         '</div>' +
+        '<div class="pc-card">' +
+          '<div class="pc-card-title">4. Active Controller &amp; Focus Logs</div>' +
+          '<label class="pc-row" style="cursor:pointer">' +
+            '<span><strong>Record Controller, Key &amp; Tab-Focus Events</strong></span>' +
+            '<input type="checkbox" id="pc-log-record-toggle">' +
+          '</label>' +
+          '<div class="pc-row">' +
+            '<small id="pc-log-count" style="color:#94a3b8">0 events</small>' +
+            '<div style="display:flex;gap:6px">' +
+              '<button type="button" id="pc-dlg-clear-logs" class="pc-btn-close">Clear</button>' +
+              '<button type="button" id="pc-dlg-copy-logs" class="pc-btn">Copy Logs</button>' +
+            '</div>' +
+          '</div>' +
+          '<pre id="pc-log-view" role="region" aria-label="Controller diagnostic logs"></pre>' +
+        '</div>' +
       '</div>';
 
     document.body.appendChild(dialog);
@@ -572,6 +742,73 @@
       settings.preventTabShortcuts = this.checked;
       saveSiteSettings(settings);
     });
+
+    var logToggle = dialog.querySelector('#pc-log-record-toggle');
+    logToggle.checked = settings.recordControllerLogs;
+    logToggle.addEventListener('change', function () {
+      settings.recordControllerLogs = this.checked;
+      saveSiteSettings(settings);
+      if (this.checked) appendCtrlLog('INFO', 'Controller logging enabled');
+    });
+
+    var renderedLogVersion = -1;
+    function refreshLogViewer() {
+      var logView = dialog.querySelector('#pc-log-view');
+      var logCount = dialog.querySelector('#pc-log-count');
+      if (!logView || !logCount || renderedLogVersion === ctrlLogsVersion) return;
+      renderedLogVersion = ctrlLogsVersion;
+      logCount.textContent = ctrlLogs.length + ' event' + (ctrlLogs.length === 1 ? '' : 's') + ' recorded';
+      logView.textContent = ctrlLogs.length
+        ? ctrlLogs.join('\n')
+        : 'No controller/focus events yet — play a bit or press L1/R1/L2/R2/PS and reopen to inspect.';
+      logView.scrollTop = logView.scrollHeight;
+    }
+    refreshLogViewer();
+
+    var clearLogsBtn = dialog.querySelector('#pc-dlg-clear-logs');
+    if (clearLogsBtn) {
+      clearLogsBtn.addEventListener('click', function () {
+        clearCtrlLogs();
+        refreshLogViewer();
+      });
+    }
+
+    var copyLogsBtn = dialog.querySelector('#pc-dlg-copy-logs');
+    if (copyLogsBtn) {
+      copyLogsBtn.addEventListener('click', function () {
+        var payload = formatCtrlLogExport();
+        var doneCopy = function (ok) {
+          copyLogsBtn.textContent = ok ? 'Copied!' : 'Copy Failed';
+          setTimeout(function () {
+            if (dialog.parentNode) copyLogsBtn.textContent = 'Copy Logs';
+          }, 1800);
+        };
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(payload).then(
+            function () { doneCopy(true); },
+            function () { doneCopy(fallbackCopyText(payload)); }
+          );
+        } else {
+          doneCopy(fallbackCopyText(payload));
+        }
+      });
+    }
+
+    function fallbackCopyText(text) {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0;';
+        dialog.appendChild(ta);
+        ta.focus();
+        ta.select();
+        var ok = document.execCommand && document.execCommand('copy');
+        dialog.removeChild(ta);
+        return Boolean(ok);
+      } catch (e) {
+        return false;
+      }
+    }
 
     function updateVideoStatusText() {
       var st = dialog.querySelector('#pc-video-status');
@@ -658,6 +895,8 @@
         return;
       }
       var pads = origGetGamepads();
+      inspectGamepadsAndLog(pads);
+      refreshLogViewer();
       var activePad = null;
       if (pads) {
         for (var p = 0; p < pads.length; p++) {
@@ -836,6 +1075,7 @@
     ensureSiteSettingsStyles();
 
     // Wrap navigator.getGamepads using the active Site Settings combo ('share_options' | 'l3_r3' | 'both' | 'off')
+    var wasComboLogged = false;
     if (origGetGamepads) {
       try {
         Object.defineProperty(navigator, 'getGamepads', {
@@ -843,8 +1083,10 @@
           value: function () {
             var list = origGetGamepads();
             if (!list) return list;
-            var settings = loadSiteSettings();
+            inspectGamepadsAndLog(list);
+            var settings = cachedSiteSettings;
             var now = Date.now();
+            var anyCombo = false;
             var patched = [];
             for (var i = 0; i < list.length; i++) {
               var gp = list[i];
@@ -853,6 +1095,7 @@
                 continue;
               }
               var comboActive = isComboActive(gp, settings.psCombo);
+              if (comboActive) anyCombo = true;
               var pulseActive = now < virtualPsPulseUntil;
               if (!comboActive && !pulseActive) {
                 patched.push(gp);
@@ -887,6 +1130,12 @@
                 vibrationActuator: gp.vibrationActuator,
                 hapticActuators: gp.hapticActuators,
               });
+            }
+            if (anyCombo && !wasComboLogged) {
+              wasComboLogged = true;
+              appendCtrlLog('COMBO', 'PS/Guide(16) triggered via ' + settings.psCombo);
+            } else if (!anyCombo) {
+              wasComboLogged = false;
             }
             return patched;
           },
@@ -1036,6 +1285,7 @@
           ((e.metaKey || e.ctrlKey) && (e.key === '[' || e.key === ']' || e.key === 'Tab' || e.key === 'w')) ||
           (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))
         ) {
+          appendCtrlLog('KEY_BLOCKED', 'key=' + e.key + ' meta=' + e.metaKey + ' ctrl=' + e.ctrlKey + ' alt=' + e.altKey);
           e.preventDefault();
           e.stopPropagation();
           keepFocusInGame();
@@ -1070,7 +1320,70 @@
     }
   }
 
+  function installGlobalDiagnosticObservers() {
+    var lastFocusedDesc = describeActiveEl();
+    appendCtrlLog('INIT', 'page=' + window.location.pathname + ' active=' + lastFocusedDesc);
+
+    window.addEventListener('gamepadconnected', function (e) {
+      var gp = e && e.gamepad;
+      appendCtrlLog(
+        'PAD_CONN',
+        gp ? '#' + gp.index + ' "' + gp.id + '" mapping=' + (gp.mapping || 'none') : 'unknown'
+      );
+      flushCtrlLogsNow();
+    });
+    window.addEventListener('gamepaddisconnected', function (e) {
+      var gp = e && e.gamepad;
+      appendCtrlLog('PAD_DISC', gp ? '#' + gp.index + ' "' + gp.id + '"' : 'unknown');
+      flushCtrlLogsNow();
+    });
+    window.addEventListener('blur', function () {
+      appendCtrlLog('WIN_BLUR', 'active=' + describeActiveEl() + ' vis=' + document.visibilityState);
+      flushCtrlLogsNow();
+    });
+    window.addEventListener('focus', function () {
+      appendCtrlLog('WIN_FOCUS', 'active=' + describeActiveEl() + ' vis=' + document.visibilityState);
+    });
+    document.addEventListener('visibilitychange', function () {
+      appendCtrlLog('VIS', 'state=' + document.visibilityState + ' active=' + describeActiveEl());
+      if (document.visibilityState === 'hidden') flushCtrlLogsNow();
+    });
+    document.addEventListener('focusin', function () {
+      var desc = describeActiveEl();
+      if (desc !== lastFocusedDesc) {
+        lastFocusedDesc = desc;
+        appendCtrlLog('FOCUS', '-> ' + desc);
+      }
+    }, true);
+    document.addEventListener('fullscreenchange', function () {
+      appendCtrlLog('FS_CHG', 'el=' + (document.fullscreenElement ? document.fullscreenElement.tagName : 'none'));
+    });
+    document.addEventListener('webkitfullscreenchange', function () {
+      appendCtrlLog('FS_WEBKIT', 'el=' + (document.webkitFullscreenElement ? document.webkitFullscreenElement.tagName : 'none'));
+    });
+    document.addEventListener('webkitbeginfullscreen', function () {
+      appendCtrlLog('FS_VIDEO', 'webkitbeginfullscreen');
+    }, true);
+    document.addEventListener('webkitendfullscreen', function () {
+      appendCtrlLog('FS_VIDEO', 'webkitendfullscreen');
+    }, true);
+    document.addEventListener('fullscreenerror', function () {
+      appendCtrlLog('FS_ERR', 'fullscreenerror');
+    });
+    window.addEventListener('pagehide', flushCtrlLogsNow);
+    window.addEventListener('keydown', function (e) {
+      if (e.key === 'Tab' || e.metaKey || e.ctrlKey || e.altKey || e.key === 'Escape' || /^Arrow/.test(e.key) || /^Gamepad/.test(e.key)) {
+        appendCtrlLog(
+          'KEY',
+          'key=' + e.key + ' code=' + e.code + ' meta=' + e.metaKey + ' ctrl=' + e.ctrlKey +
+            ' alt=' + e.altKey + ' prevented=' + e.defaultPrevented + ' active=' + describeActiveEl()
+        );
+      }
+    });
+  }
+
   function onDomReady() {
+    installGlobalDiagnosticObservers();
     mountServerBar();
     setupStreamControllerSafeguards();
   }

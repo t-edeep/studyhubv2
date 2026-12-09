@@ -174,7 +174,7 @@
   var MAX_CTRL_LOGS = 200;
   var ML_SETTINGS_KEY = 'mlSettings';
   var DEFAULT_SITE_SETTINGS = {
-    fullscreenMode: 'element', // 'element' (document.documentElement) | 'video' (iPad native <video>)
+    safariScrollMode: true,    // Allows native Safari swipe-down scroll to collapse tab strip to compact site pill
     psCombo: 'share_options',  // 'share_options' | 'l3_r3' | 'both' | 'off'
     showFloatingHud: true,
     preventTabShortcuts: true,
@@ -266,7 +266,7 @@
       '=== PC Game Stream Controller Diagnostic Logs ===',
       'Page: ' + window.location.href,
       'UA: ' + navigator.userAgent + ' | touchPts=' + navigator.maxTouchPoints + ' | standalone=' + Boolean(window.navigator.standalone),
-      'Settings: fsMode=' + cachedSiteSettings.fullscreenMode + ' forceVideo=' + readMlForceVideoRenderer() +
+      'Settings: scrollMode=' + cachedSiteSettings.safariScrollMode + ' scrollY=' + Math.round(window.scrollY || 0) +
         ' psCombo=' + cachedSiteSettings.psCombo + ' focusLock=' + cachedSiteSettings.preventTabShortcuts,
       'ActiveGamepads: ' + padsDesc,
       'Events (' + ctrlLogs.length + '):',
@@ -310,7 +310,7 @@
             '#' + gp.index + ' ' + bName + '(' + b + ') ' + (isDown ? 'DOWN' : 'UP') +
               ' val=' + valStr + ' active=' + describeActiveEl() +
               ' focus=' + (typeof document.hasFocus === 'function' ? document.hasFocus() : '?') +
-              ' fs=' + (isAnyFullscreenActive() ? '1' : '0')
+              ' scrollY=' + Math.round(window.scrollY || 0)
           );
         } else if (b === 6 || b === 7) {
           var v = btn && typeof btn.value === 'number' ? btn.value : 0;
@@ -334,9 +334,7 @@
       if (raw) {
         var parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
-          if (parsed.fullscreenMode === 'element' || parsed.fullscreenMode === 'video') {
-            out.fullscreenMode = parsed.fullscreenMode;
-          }
+          if (typeof parsed.safariScrollMode === 'boolean') out.safariScrollMode = parsed.safariScrollMode;
           if (
             parsed.psCombo === 'share_options' ||
             parsed.psCombo === 'l3_r3' ||
@@ -356,35 +354,18 @@
 
   var cachedSiteSettings = loadSiteSettings();
 
+  function applyScrollModeClass(enabled) {
+    if (!isStreamPage || !document.documentElement) return;
+    document.documentElement.classList.toggle('pc-scroll-mode', Boolean(enabled));
+  }
+
   function saveSiteSettings(next) {
     cachedSiteSettings = Object.assign({}, DEFAULT_SITE_SETTINGS, next);
     try {
       localStorage.setItem(SITE_SETTINGS_KEY, JSON.stringify(cachedSiteSettings));
     } catch (e) {}
-    syncMlVideoRendererPreference(cachedSiteSettings.fullscreenMode === 'video');
+    applyScrollModeClass(cachedSiteSettings.safariScrollMode);
     document.dispatchEvent(new CustomEvent('pc-site-settings-changed', { detail: cachedSiteSettings }));
-  }
-
-  function readMlForceVideoRenderer() {
-    try {
-      var raw = localStorage.getItem(ML_SETTINGS_KEY);
-      if (!raw) return false;
-      return Boolean(JSON.parse(raw).forceVideoElementRenderer);
-    } catch (e) {
-      return false;
-    }
-  }
-
-  function syncMlVideoRendererPreference(enable) {
-    try {
-      var raw = localStorage.getItem(ML_SETTINGS_KEY);
-      var parsed = raw ? JSON.parse(raw) : {};
-      if (!parsed || typeof parsed !== 'object') parsed = {};
-      if (Boolean(parsed.forceVideoElementRenderer) !== Boolean(enable)) {
-        parsed.forceVideoElementRenderer = Boolean(enable);
-        localStorage.setItem(ML_SETTINGS_KEY, JSON.stringify(parsed));
-      }
-    } catch (e) {}
   }
 
   function showBriefNotice(text, durationMs) {
@@ -406,117 +387,6 @@
       }, 450);
     }, durationMs || 4500);
   }
-
-  // Wrap Element.prototype.requestFullscreen so both our button and Moonlight Web's sidebar button
-  // use document.documentElement.requestFullscreen() (PS5 site behavior) or iPad Native <video> fullscreen
-  var origElementRequestFullscreen =
-    typeof Element !== 'undefined' && Element.prototype.requestFullscreen
-      ? Element.prototype.requestFullscreen
-      : null;
-  var origDocumentExitFullscreen =
-    typeof document !== 'undefined' && document.exitFullscreen ? document.exitFullscreen.bind(document) : null;
-  var insideSiteFullscreenCall = false;
-
-  function isVideoFullscreenActive(videoEl) {
-    return Boolean(videoEl && videoEl.webkitDisplayingFullscreen);
-  }
-
-  function isAnyFullscreenActive() {
-    var videoEl = document.querySelector('video.video-stream, video');
-    return Boolean(
-      document.fullscreenElement ||
-        document.webkitFullscreenElement ||
-        isVideoFullscreenActive(videoEl) ||
-        document.documentElement.classList.contains('pc-css-fullscreen')
-    );
-  }
-
-  function requestElementFullscreen(targetEl) {
-    if (origElementRequestFullscreen) {
-      // Call with no arguments first (mirrors PS5 site; avoids iPadOS issues with { navigationUI: "hide" })
-      try {
-        var res = origElementRequestFullscreen.call(targetEl);
-        if (res && typeof res.then === 'function') {
-          return res.catch(function () {
-            var webkitReq = targetEl.webkitRequestFullscreen || targetEl.webkitRequestFullScreen;
-            if (typeof webkitReq === 'function') return Promise.resolve(webkitReq.call(targetEl));
-            document.documentElement.classList.add('pc-css-fullscreen');
-          });
-        }
-        return Promise.resolve(res);
-      } catch (e) {}
-    }
-    var webkitReq = targetEl.webkitRequestFullscreen || targetEl.webkitRequestFullScreen;
-    if (typeof webkitReq === 'function') {
-      try {
-        return Promise.resolve(webkitReq.call(targetEl));
-      } catch (e) {}
-    }
-    document.documentElement.classList.toggle('pc-css-fullscreen');
-    try { window.scrollTo(0, 1); } catch (e) {}
-    return Promise.resolve();
-  }
-
-  function enterSiteFullscreen(preferredMode) {
-    var mode = preferredMode || loadSiteSettings().fullscreenMode;
-    if (insideSiteFullscreenCall) return Promise.resolve();
-    insideSiteFullscreenCall = true;
-    appendCtrlLog('FS', 'enterSiteFullscreen mode=' + mode);
-    try {
-      if (mode === 'video') {
-        var videoEl = document.querySelector('video.video-stream, video');
-        if (videoEl && typeof videoEl.webkitEnterFullscreen === 'function') {
-          try {
-            videoEl.webkitEnterFullscreen();
-            return Promise.resolve();
-          } catch (e) {
-            appendCtrlLog('FS_ERR', 'video.webkitEnterFullscreen threw: ' + (e && e.message ? e.message : e));
-          }
-        }
-        syncMlVideoRendererPreference(true);
-        appendCtrlLog('FS', 'no <video> yet, enabled forceVideoElementRenderer & fell back to element fullscreen');
-        showBriefNotice(
-          'Native Video Fullscreen enabled for next stream — using standard full screen for now (reconnect stream once for <video> player).',
-          5200
-        );
-      }
-      return requestElementFullscreen(document.documentElement);
-    } finally {
-      insideSiteFullscreenCall = false;
-    }
-  }
-
-  function exitSiteFullscreen() {
-    appendCtrlLog('FS', 'exitSiteFullscreen');
-    document.documentElement.classList.remove('pc-css-fullscreen');
-    var videoEl = document.querySelector('video.video-stream, video');
-    if (isVideoFullscreenActive(videoEl) && typeof videoEl.webkitExitFullscreen === 'function') {
-      try { videoEl.webkitExitFullscreen(); } catch (e) {}
-    }
-    if (origDocumentExitFullscreen && document.fullscreenElement) {
-      try { return origDocumentExitFullscreen(); } catch (e) {}
-    }
-    var webkitExit = document.webkitExitFullscreen || document.webkitCancelFullScreen;
-    if (typeof webkitExit === 'function' && document.webkitFullscreenElement) {
-      try { return Promise.resolve(webkitExit.call(document)); } catch (e) {}
-    }
-    return Promise.resolve();
-  }
-
-  (function installSafariFullscreenHooks() {
-    if (typeof Element === 'undefined' || !isStreamPage) {
-      return;
-    }
-    Element.prototype.requestFullscreen = function () {
-      if (this === document.body && !insideSiteFullscreenCall) {
-        return enterSiteFullscreen();
-      }
-      return requestElementFullscreen(this);
-    };
-    if (!document.exitFullscreen) {
-      document.exitFullscreen = exitSiteFullscreen;
-    }
-  })();
 
   // Native <dialog> Site Settings + Live Controller Tester (works on both index.html and stream.html)
   var controllerDiagRaf = 0;
@@ -588,9 +458,12 @@
       '#pc-stream-hud { position:fixed; top:10px; right:10px; z-index:99997; display:flex; align-items:center; gap:6px; }' +
       '#pc-stream-hud button { padding:7px 11px; border-radius:999px; background:rgba(15,23,42,0.78); border:1px solid rgba(148,163,184,0.36); color:#f8fafc; ' +
       'font:600 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; backdrop-filter:blur(8px); cursor:pointer; touch-action:manipulation; }' +
-      '#pc-stream-hud button.pc-fs-active { border-color:rgba(34,197,94,0.65); color:#bbf7d0; }' +
-      'html.stream, body.stream { height:100dvh !important; width:100vw !important; overflow:hidden !important; -webkit-user-select:none; user-select:none; touch-action:none; }' +
-      'html.pc-css-fullscreen #root, html.pc-css-fullscreen canvas, html.pc-css-fullscreen video { position:fixed !important; inset:0 !important; width:100vw !important; height:100dvh !important; object-fit:contain; }' +
+      '#pc-stream-hud button.pc-mode-collapsed { border-color:rgba(34,197,94,0.65); color:#bbf7d0; }' +
+      'html.stream.pc-scroll-mode, html.stream.pc-scroll-mode body { height:auto !important; min-height:185vh !important; width:100vw !important; overflow-y:auto !important; overflow-x:hidden !important; touch-action:pan-y !important; -webkit-overflow-scrolling:touch; overscroll-behavior:none !important; -webkit-user-select:none; user-select:none; }' +
+      'html.stream:not(.pc-scroll-mode), html.stream:not(.pc-scroll-mode) body { height:100dvh !important; width:100vw !important; overflow:hidden !important; touch-action:none !important; overscroll-behavior:none !important; -webkit-user-select:none; user-select:none; }' +
+      'html.stream #input { position:fixed !important; inset:0 !important; width:100vw !important; height:100dvh !important; z-index:0; }' +
+      '#pc-scroll-spacer { display:none; width:1px; height:85vh; pointer-events:none; opacity:0; }' +
+      'html.pc-scroll-mode #pc-scroll-spacer { display:block; }' +
       '#pc-ps-guide-btn, #pc-sidebar-settings-btn { width:100%; margin-top:6px; padding:8px 10px; border-radius:6px; border:1px solid rgba(56,189,248,0.45); background:rgba(14,165,233,0.22); color:#e0f2fe; font-weight:600; cursor:pointer; }';
     document.head.appendChild(style);
   }
@@ -638,9 +511,6 @@
       dialog.dispatchEvent(new CustomEvent('close'));
     }
 
-    var videoCount = document.querySelectorAll('video.video-stream, video').length;
-    var forceVideoOn = readMlForceVideoRenderer();
-
     dialog.innerHTML =
       '<div class="pc-dlg-head">' +
         '<h1 id="pc-settings-title">iPad &amp; Controller Site Settings</h1>' +
@@ -648,21 +518,18 @@
       '</div>' +
       '<div class="pc-dlg-body">' +
         '<div class="pc-card">' +
-          '<div class="pc-card-title">1. Full Screen Mode</div>' +
+          '<div class="pc-card-title">1. Safari Compact Scroll Mode</div>' +
           '<label class="pc-opt">' +
-            '<input type="radio" name="pc-fs-mode" value="element">' +
-            '<span><strong>Standard Web Full Screen (Recommended Default)</strong>' +
-            '<small>Uses document.documentElement.requestFullscreen() (same as PS5 site). Hides Safari bars while keeping controls &amp; lowest latency.</small></span>' +
+            '<input type="radio" name="pc-scroll-mode" value="scroll">' +
+            '<span><strong>Allow Page Scroll to Hide Safari Tabs (Recommended)</strong>' +
+            '<small>Lets you swipe down/up on the screen so Safari shrinks to only the site name pill (fixing L1/R1/L2/R2 controller glitches) while keeping the stream pinned.</small></span>' +
           '</label>' +
           '<label class="pc-opt">' +
-            '<input type="radio" name="pc-fs-mode" value="video">' +
-            '<span><strong>iPad Native Video Full Screen (&lt;video&gt; Player)</strong>' +
-            '<small>Strongest block against Safari L1/R1 tab-switching &amp; UI focus glitches. Automatically turns on Force Video Element Renderer.</small></span>' +
+            '<input type="radio" name="pc-scroll-mode" value="touch">' +
+            '<span><strong>Game Touch / Mouse Mode (Locks Scroll)</strong>' +
+            '<small>Locks page scrolling so finger drags move the PC mouse cursor instead.</small></span>' +
           '</label>' +
-          '<div class="pc-row">' +
-            '<small id="pc-video-status" style="color:#94a3b8"></small>' +
-            (isStreamPage ? '<button type="button" id="pc-dlg-enter-fs" class="pc-btn">Enter Full Screen Now</button>' : '') +
-          '</div>' +
+          '<small id="pc-scroll-status" style="color:#94a3b8"></small>' +
         '</div>' +
         '<div class="pc-card">' +
           '<div class="pc-card-title">2. Controller &amp; Safari Protection</div>' +
@@ -676,7 +543,7 @@
             '</select>' +
           '</div>' +
           '<label class="pc-row" style="cursor:pointer">' +
-            '<span><strong>Show Top-Right Full Screen &amp; Settings Pills</strong></span>' +
+            '<span><strong>Show Top-Right Scroll &amp; Settings Pills</strong></span>' +
             '<input type="checkbox" id="pc-hud-toggle">' +
           '</label>' +
           '<label class="pc-row" style="cursor:pointer">' +
@@ -711,14 +578,14 @@
     document.body.appendChild(dialog);
 
     // Initialize control values
-    var radios = dialog.querySelectorAll('input[name="pc-fs-mode"]');
+    var radios = dialog.querySelectorAll('input[name="pc-scroll-mode"]');
     for (var i = 0; i < radios.length; i++) {
-      radios[i].checked = radios[i].value === settings.fullscreenMode;
+      radios[i].checked = (radios[i].value === 'scroll') === Boolean(settings.safariScrollMode);
       radios[i].addEventListener('change', function () {
         if (!this.checked) return;
-        settings.fullscreenMode = this.value;
+        settings.safariScrollMode = this.value === 'scroll';
         saveSiteSettings(settings);
-        updateVideoStatusText();
+        updateScrollStatusText();
       });
     }
 
@@ -810,24 +677,15 @@
       }
     }
 
-    function updateVideoStatusText() {
-      var st = dialog.querySelector('#pc-video-status');
+    function updateScrollStatusText() {
+      var st = dialog.querySelector('#pc-scroll-status');
       if (!st) return;
-      var fv = readMlForceVideoRenderer();
+      var sy = Math.round(window.scrollY || 0);
       st.textContent =
-        'Force Video Renderer: ' + (fv ? 'ON' : 'OFF') +
-        (isStreamPage ? ' | Active <video>: ' + (videoCount > 0 ? 'Yes' : 'No (Canvas/WebCodecs)') : '');
+        'Scroll Position: ' + sy + 'px' +
+        (sy > 20 ? ' (Scrolled — Safari tabs should stay hidden)' : ' (At top — swipe down/up on stream to hide Safari tabs)');
     }
-    updateVideoStatusText();
-
-    var enterFsBtn = dialog.querySelector('#pc-dlg-enter-fs');
-    if (enterFsBtn) {
-      enterFsBtn.addEventListener('click', function () {
-        var mode = settings.fullscreenMode;
-        closeSettingsModal();
-        enterSiteFullscreen(mode);
-      });
-    }
+    updateScrollStatusText();
 
     var sendPsBtn = dialog.querySelector('#pc-dlg-send-ps');
     if (sendPsBtn) {
@@ -1143,25 +1001,64 @@
       } catch (e) {}
     }
 
+    function isUiOverlayTarget(t) {
+      while (t) {
+        if (
+          t.id === 'pc-stream-hud' ||
+          t.id === 'pc-site-settings-dialog' ||
+          t.id === 'pc-site-settings-backdrop' ||
+          t.id === 'sidebar-root' ||
+          (t.id === 'modal-overlay' && !t.classList.contains('modal-disabled'))
+        ) {
+          return true;
+        }
+        t = t.parentNode;
+      }
+      return false;
+    }
+
+    function ensureScrollSpacer() {
+      if (!document.getElementById('pc-scroll-spacer')) {
+        var sp = document.createElement('div');
+        sp.id = 'pc-scroll-spacer';
+        sp.setAttribute('aria-hidden', 'true');
+        document.body.appendChild(sp);
+      }
+      applyScrollModeClass(cachedSiteSettings.safariScrollMode);
+    }
+
+    // In Scroll Mode, block stream.js document/input touch listeners from calling e.preventDefault()
+    // so dragging vertically triggers iPadOS Safari's native tab-bar collapse into compact site pill.
+    function allowNativeSafariScrollCapture(ev) {
+      if (!cachedSiteSettings.safariScrollMode || isInteractiveControlFocused() || isUiOverlayTarget(ev.target)) {
+        return;
+      }
+      ev.stopPropagation();
+    }
+    window.addEventListener('touchstart', allowNativeSafariScrollCapture, { capture: true, passive: true });
+    window.addEventListener('touchmove', allowNativeSafariScrollCapture, { capture: true, passive: true });
+    window.addEventListener('touchend', allowNativeSafariScrollCapture, { capture: true, passive: true });
+    window.addEventListener('touchcancel', allowNativeSafariScrollCapture, { capture: true, passive: true });
+
     function mountFloatingHud() {
+      ensureScrollSpacer();
       var hud = document.getElementById('pc-stream-hud');
       if (!hud) {
         hud = document.createElement('div');
         hud.id = 'pc-stream-hud';
         isolateInteractiveOverlay(hud);
 
-        var fsBtn = document.createElement('button');
-        fsBtn.id = 'pc-hud-fs-btn';
-        fsBtn.type = 'button';
-        fsBtn.textContent = 'Full Screen';
-        fsBtn.addEventListener('click', function (e) {
+        var scrollBtn = document.createElement('button');
+        scrollBtn.id = 'pc-hud-scroll-btn';
+        scrollBtn.type = 'button';
+        scrollBtn.textContent = 'Swipe ↑ Hide Tabs';
+        scrollBtn.addEventListener('click', function (e) {
           e.stopPropagation();
-          if (isAnyFullscreenActive()) {
-            exitSiteFullscreen();
-          } else {
-            enterSiteFullscreen();
-          }
-          setTimeout(refreshHudState, 120);
+          var next = loadSiteSettings();
+          next.safariScrollMode = !next.safariScrollMode;
+          saveSiteSettings(next);
+          appendCtrlLog('SCROLL_MODE', 'safariScrollMode=' + next.safariScrollMode + ' scrollY=' + Math.round(window.scrollY || 0));
+          refreshHudState();
         });
 
         var stBtn = document.createElement('button');
@@ -1173,7 +1070,7 @@
           openSiteSettingsDialog();
         });
 
-        hud.appendChild(fsBtn);
+        hud.appendChild(scrollBtn);
         hud.appendChild(stBtn);
         document.body.appendChild(hud);
       }
@@ -1184,19 +1081,22 @@
       var hud = document.getElementById('pc-stream-hud');
       if (!hud) return;
       var s = loadSiteSettings();
+      applyScrollModeClass(s.safariScrollMode);
       hud.style.display = s.showFloatingHud ? 'flex' : 'none';
-      var fsBtn = document.getElementById('pc-hud-fs-btn');
-      if (fsBtn) {
-        var active = isAnyFullscreenActive();
-        fsBtn.textContent = active ? 'Exit Full' : 'Full Screen';
-        fsBtn.classList.toggle('pc-fs-active', active);
+      var scrollBtn = document.getElementById('pc-hud-scroll-btn');
+      if (scrollBtn) {
+        var scrolledDown = (window.scrollY || 0) > 20;
+        if (s.safariScrollMode) {
+          scrollBtn.textContent = scrolledDown ? 'Tabs Hidden ✓' : 'Swipe ↑ Hide Tabs';
+          scrollBtn.classList.toggle('pc-mode-collapsed', scrolledDown);
+        } else {
+          scrollBtn.textContent = 'Touch: Mouse';
+          scrollBtn.classList.remove('pc-mode-collapsed');
+        }
       }
     }
 
-    document.addEventListener('fullscreenchange', refreshHudState);
-    document.addEventListener('webkitfullscreenchange', refreshHudState);
-    document.addEventListener('webkitbeginfullscreen', refreshHudState, true);
-    document.addEventListener('webkitendfullscreen', refreshHudState, true);
+    window.addEventListener('scroll', refreshHudState, { passive: true });
     document.addEventListener('pc-site-settings-changed', refreshHudState);
 
     function isInteractiveControlFocused() {
@@ -1294,13 +1194,12 @@
       true
     );
 
-    // Return focus to game canvas immediately after tapping buttons + collapse Safari address bar
+    // Return focus to game canvas immediately after tapping buttons (do not reset scrollY)
     document.addEventListener(
       'pointerup',
       function () {
         if (isInteractiveControlFocused()) return;
         setTimeout(keepFocusInGame, 50);
-        try { window.scrollTo(0, 1); } catch (e) {}
       },
       true
     );
@@ -1316,7 +1215,7 @@
       window.navigator.standalone === true ||
       (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
     if (isIPad && !isStandalonePwa) {
-      showBriefNotice('Tap Full Screen (top-right) for edge-to-edge play  •  Site Settings has Native Video & Pad Tester', 6000);
+      showBriefNotice('Swipe up/down on the stream to shrink Safari into the compact site bar (fixes L1/R1/triggers)!', 6500);
     }
   }
 

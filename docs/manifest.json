@@ -1,0 +1,11 @@
+{
+    "theme_color":  "#000000",
+    "name":  "PC Game Stream",
+    "display":  "standalone",
+    "short_name":  "PC Stream",
+    "background_color":  "#090d16",
+    "start_url":  "./",
+    "icons":  [
+
+              ]
+}

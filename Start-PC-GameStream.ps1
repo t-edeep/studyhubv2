@@ -23,9 +23,12 @@ if ([string]::IsNullOrWhiteSpace($GitHubPagesUrl)) {
         }
     } catch {}
 }
+if ([string]::IsNullOrWhiteSpace($GitHubPagesUrl)) {
+    $GitHubPagesUrl = "https://YOUR-USERNAME.github.io/pc-stream/"
+}
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "   PC Steam Game Stream - Sunshine + Moonlight Web + HTTPS" -ForegroundColor Cyan
+Write-Host "   PC Steam Game Stream - PC Bridge & Cloudflare HTTPS Tunnel" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -53,7 +56,7 @@ if (-not (Test-Path $VigemDriver) -and $VigemInstaller) {
     }
 }
 
-# 2. Ensure cloudflared.exe exists
+# 2. Ensure cloudflared.exe & node.exe exist
 $ToolsDir = Join-Path $RootDir "tools"
 if (-not (Test-Path $ToolsDir)) { New-Item -ItemType Directory -Path $ToolsDir | Out-Null }
 $CloudflaredExe = Join-Path $ToolsDir "cloudflared.exe"
@@ -68,10 +71,17 @@ if (-not (Test-Path $CloudflaredExe)) {
     }
 }
 
-# Stop any prior instances started from earlier runs so ports don't collide
-Stop-Process -Name "web-server" -Force -ErrorAction SilentlyContinue
-Stop-Process -Name "sunshine" -Force -ErrorAction SilentlyContinue
-Stop-Process -Name "cloudflared" -Force -ErrorAction SilentlyContinue
+$NodeExe = (Get-Command node -ErrorAction SilentlyContinue).Source
+if (-not $NodeExe) {
+    Write-Host "ERROR: Node.js was not found in PATH (needed for CORS/session proxy)." -ForegroundColor Red
+    exit 1
+}
+
+# Stop prior instances cleanly
+Stop-Process -Name "web-server","sunshine","cloudflared" -Force -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    $_.CommandLine -match "cors-proxy\.js"
+} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 300
 
 $SunDir = Join-Path $RootDir "sunshine\Sunshine"
@@ -80,46 +90,57 @@ $SunConf = Join-Path $RootDir "sunshine\config\sunshine.conf"
 $MwDir = Join-Path $RootDir "moonlight-web\package"
 $MwExe = Join-Path $MwDir "web-server.exe"
 $MwConf = Join-Path $MwDir "server\config.json"
+$ProxyJs = Join-Path $ToolsDir "cors-proxy.js"
 
+$InternalPort = $Port + 1
 $SunOut = Join-Path $ToolsDir "sunshine.log"
 $SunErr = Join-Path $ToolsDir "sunshine.err.log"
 $MwOut = Join-Path $ToolsDir "moonlight-web.log"
 $MwErr = Join-Path $ToolsDir "moonlight-web.err.log"
+$ProxyLog = Join-Path $ToolsDir "proxy.log"
+$ProxyErr = Join-Path $ToolsDir "proxy.err.log"
 $TunnelLog = Join-Path $ToolsDir "tunnel.log"
-Remove-Item $SunOut, $SunErr, $MwOut, $MwErr, $TunnelLog -Force -ErrorAction SilentlyContinue
+Remove-Item $SunOut, $SunErr, $MwOut, $MwErr, $ProxyLog, $ProxyErr, $TunnelLog -Force -ErrorAction SilentlyContinue
 
 $SunProc = $null
 $MwProc = $null
+$ProxyProc = $null
 $TunnelProc = $null
 
 try {
     # 3. Start Sunshine (RTX 5070 NVENC host)
-    Write-Host "[1/3] Starting Sunshine host (RTX 5070 NVENC + Steam Big Picture)..." -ForegroundColor Green
+    Write-Host "[1/4] Starting Sunshine host (RTX 5070 NVENC + Steam Big Picture)..." -ForegroundColor Green
     $SunProc = Start-Process -FilePath $SunExe -ArgumentList "`"$SunConf`"" -WorkingDirectory $SunDir -RedirectStandardOutput $SunOut -RedirectStandardError $SunErr -WindowStyle Hidden -PassThru
 
-    # 4. Start Moonlight Web server
-    Write-Host "[2/3] Starting Moonlight Web server on port $Port..." -ForegroundColor Green
-    $MwProc = Start-Process -FilePath $MwExe -ArgumentList "--config-path `"$MwConf`" --bind-address 0.0.0.0:$Port" -WorkingDirectory $MwDir -RedirectStandardOutput $MwOut -RedirectStandardError $MwErr -WindowStyle Hidden -PassThru
+    # 4. Start Moonlight Web on internal port (8081)
+    Write-Host "[2/4] Starting Moonlight Web backend on 127.0.0.1:$InternalPort..." -ForegroundColor Green
+    $MwProc = Start-Process -FilePath $MwExe -ArgumentList "--config-path `"$MwConf`" --bind-address 127.0.0.1:$InternalPort" -WorkingDirectory $MwDir -RedirectStandardOutput $MwOut -RedirectStandardError $MwErr -WindowStyle Hidden -PassThru
 
-    $MwReady = $false
+    # 5. Start CORS + Safari session-bridge proxy on $Port (8080)
+    Write-Host "[3/4] Starting GitHub Pages CORS + session bridge on port $Port..." -ForegroundColor Green
+    $env:PROXY_PORT = "$Port"
+    $env:TARGET_PORT = "$InternalPort"
+    $ProxyProc = Start-Process -FilePath $NodeExe -ArgumentList "`"$ProxyJs`"" -WorkingDirectory $RootDir -RedirectStandardOutput $ProxyLog -RedirectStandardError $ProxyErr -WindowStyle Hidden -PassThru
+
+    $ProxyReady = $false
     for ($i = 0; $i -lt 25; $i++) {
         Start-Sleep -Milliseconds 400
         try {
             $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/config.js" -UseBasicParsing -TimeoutSec 2
             if ($resp.StatusCode -eq 200) {
-                $MwReady = $true
+                $ProxyReady = $true
                 break
             }
         } catch {}
     }
-    if (-not $MwReady) {
-        Write-Host "WARNING: Moonlight Web took longer than expected to respond on port $Port. Check tools\moonlight-web.err.log" -ForegroundColor Yellow
+    if (-not $ProxyReady) {
+        Write-Host "WARNING: Backend took longer than expected on port $Port. Check tools\proxy.err.log / tools\moonlight-web.err.log" -ForegroundColor Yellow
     } else {
-        Write-Host "      Moonlight Web is ONLINE!" -ForegroundColor Green
+        Write-Host "      PC Backend Bridge is ONLINE (LAN IP: $LanIp, Port: $Port)!" -ForegroundColor Green
     }
 
-    # 5. Start Cloudflare HTTPS Quick Tunnel
-    Write-Host "[3/3] Starting Cloudflare HTTPS Tunnel (works anywhere, even outside home)..." -ForegroundColor Green
+    # 6. Start Cloudflare HTTPS Quick Tunnel so GitHub Pages talks cleanly to PC without Mixed Content
+    Write-Host "[4/4] Starting Cloudflare HTTPS Tunnel for your permanent GitHub Pages site..." -ForegroundColor Green
     $TunnelProc = Start-Process -FilePath $CloudflaredExe -ArgumentList "tunnel --url http://127.0.0.1:$Port --no-autoupdate --logfile `"$TunnelLog`"" -WindowStyle Hidden -PassThru
 
     $TunnelUrl = $null
@@ -134,7 +155,7 @@ try {
         }
     }
 
-    # 6. Save live tunnel URL to docs/live-server.json and push to GitHub Pages if configured
+    # 7. Sync tunnel URL to docs/live-server.json so the permanent GitHub Pages URL auto-connects without changing URL!
     $LiveJsonPath = Join-Path $RootDir "docs\live-server.json"
     $LanUrl = "http://${LanIp}:$Port"
     $liveObj = [ordered]@{
@@ -155,47 +176,42 @@ try {
         } catch {}
 
         if ($hasRemote) {
-            Write-Host "      Syncing live URL to GitHub Pages (so your iPad bookmark updates automatically)..." -ForegroundColor Gray
+            Write-Host "      Syncing live PC backend to GitHub Pages (so your site URL never changes)..." -ForegroundColor Gray
             try {
                 git -C $RootDir add docs/live-server.json 2>$null
-                git -C $RootDir commit -m "Update live stream tunnel URL" --only docs/live-server.json 2>$null | Out-Null
+                git -C $RootDir commit -m "Update live PC backend tunnel" --only docs/live-server.json 2>$null | Out-Null
                 git -C $RootDir push origin main 2>$null | Out-Null
-                Write-Host "      GitHub Pages live-server.json updated!" -ForegroundColor Green
+                Write-Host "      GitHub Pages synced!" -ForegroundColor Green
             } catch {
-                Write-Host "      (Note: could not auto-push live-server.json; use direct Cloudflare link below)" -ForegroundColor DarkYellow
+                Write-Host "      (Note: could not auto-push live-server.json; use the ?backend= link below)" -ForegroundColor DarkYellow
             }
         }
     }
 
+    $CleanPages = $GitHubPagesUrl.TrimEnd('/')
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Green
     Write-Host "   READY! KEEP THIS WINDOW OPEN WHILE PLAYING ON YOUR iPAD" -ForegroundColor Green
     Write-Host "============================================================" -ForegroundColor Green
     Write-Host ""
-    if (-not [string]::IsNullOrWhiteSpace($GitHubPagesUrl)) {
-        $CleanPages = $GitHubPagesUrl.TrimEnd('/')
-        Write-Host "  Permanent GitHub Pages Site (Bookmark on iPad):" -ForegroundColor Cyan
-        Write-Host "  $CleanPages/" -ForegroundColor Cyan
-        if ($TunnelUrl) {
-            Write-Host "  One-Tap Magic Link:" -ForegroundColor Gray
-            Write-Host "  $CleanPages/?server=$([uri]::EscapeDataString($TunnelUrl))" -ForegroundColor Gray
-        }
-        Write-Host ""
-    }
+    Write-Host "  >>> YOUR SINGLE PERMANENT iPAD SITE (URL NEVER CHANGES): <<<" -ForegroundColor Cyan
+    Write-Host "  $CleanPages/" -ForegroundColor Cyan
+    Write-Host ""
     if ($TunnelUrl) {
-        Write-Host "  Direct HTTPS Stream Site (Works at school / anywhere):" -ForegroundColor Yellow
-        Write-Host "  $TunnelUrl" -ForegroundColor Yellow
+        $MagicLink = "$CleanPages/?backend=$([uri]::EscapeDataString($TunnelUrl))"
+        Write-Host "  PC HTTPS Backend Tunnel URL:  $TunnelUrl" -ForegroundColor Yellow
+        Write-Host "  Instant Connect Link:         $MagicLink" -ForegroundColor Yellow
         Write-Host ""
     } else {
         Write-Host "  WARNING: Could not detect Cloudflare HTTPS tunnel URL." -ForegroundColor Red
     }
-    Write-Host "  Home Wi-Fi Direct URL:  $LanUrl" -ForegroundColor Gray
-    Write-Host "  PC Sunshine Admin UI:   https://localhost:47990" -ForegroundColor Gray
+    Write-Host "  Home Wi-Fi Direct Backup URL: $LanUrl/" -ForegroundColor Gray
+    Write-Host "  PC Sunshine Admin UI:         https://localhost:47990" -ForegroundColor Gray
     Write-Host ""
-    Write-Host "  TIP for first time setup:" -ForegroundColor White
-    Write-Host "  1) Open https://localhost:47990 on this PC once to create your Sunshine login." -ForegroundColor White
-    Write-Host "  2) Open the HTTPS stream site above -> create your Moonlight Web login -> Add Host: 127.0.0.1 -> enter PIN in Sunshine." -ForegroundColor White
-    Write-Host "  3) On slow/school Wi-Fi: inside Moonlight Web settings set Data Transport -> WebSockets." -ForegroundColor White
+    Write-Host "  FIRST-TIME PAIRING (PC browser):" -ForegroundColor White
+    Write-Host "  1) Open https://localhost:47990 to set your Sunshine login." -ForegroundColor White
+    Write-Host "  2) Open $LanUrl/ (or your GitHub Pages link) -> Add Host 127.0.0.1 Port 47989 -> enter PIN in Sunshine." -ForegroundColor White
+    Write-Host "  3) On school / slow Wi-Fi: in stream settings set Data Transport -> WebSockets." -ForegroundColor White
     Write-Host ""
     Write-Host "Press Ctrl+C or close this window to stop streaming." -ForegroundColor DarkGray
 
@@ -205,6 +221,7 @@ try {
 } finally {
     Write-Host "Stopping streaming services..." -ForegroundColor Yellow
     if ($TunnelProc -and -not $TunnelProc.HasExited) { Stop-Process -Id $TunnelProc.Id -Force -ErrorAction SilentlyContinue }
+    if ($ProxyProc -and -not $ProxyProc.HasExited) { Stop-Process -Id $ProxyProc.Id -Force -ErrorAction SilentlyContinue }
     if ($MwProc -and -not $MwProc.HasExited) { Stop-Process -Id $MwProc.Id -Force -ErrorAction SilentlyContinue }
     if ($SunProc -and -not $SunProc.HasExited) { Stop-Process -Id $SunProc.Id -Force -ErrorAction SilentlyContinue }
 }

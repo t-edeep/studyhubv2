@@ -1,26 +1,23 @@
-# PC Steam Game Stream (Sunshine + Moonlight Web + GitHub Pages + Cloudflare)
+# PC Steam Game Stream (Single GitHub Pages Site + Cloudflare Tunnel + Sunshine + Moonlight Web)
 
-Stream Steam games and desktop apps from your Windows PC (NVIDIA GeForce RTX 5070 NVENC) directly to **iPad Safari** from anywhere—no App Store apps needed on the iPad.
+Stream Steam games and desktop apps from your Windows PC (NVIDIA GeForce RTX 5070 NVENC) directly inside a **single permanent GitHub Pages website** (`https://<your-username>.github.io/<repo>/`) on iPad Safari—without the URL ever changing or redirecting away.
 
-## What's Installed & Configured
+## How It Works (Same Architecture as PS5 Remote Play)
 
-- **Sunshine** (`sunshine/Sunshine/sunshine.exe`) pre-configured in `sunshine/config/sunshine.conf` for RTX 5070 NVENC hardware encoding (`h264_nvenc` / `hevc_nvenc`) with encrypted LAN & WAN streaming and **Steam Big Picture** + **Desktop** in `apps.json`.
-- **Moonlight Web** (`moonlight-web/package/web-server.exe`) pre-configured on port `8080` (`webrtc.port_range` `40000-40100`, Google STUN, plus WebSockets transport support).
-- **Cloudflare Quick Tunnel** (`tools/cloudflared.exe`) for instant free HTTPS access outside your home network.
-- **Virtual Gamepad Driver Installer** (`installers/ViGEmBus_*.exe`) ready to install Xbox/PlayStation controller emulation if not already present on Windows.
-- **GitHub Pages Portal** (`docs/`) deployed via `.github/workflows/deploy-pages.yml` and `Push-To-GitHub.bat` so you have a permanent bookmarkable iPad site (`https://<user>.github.io/<repo>/`) that auto-tracks your latest Cloudflare tunnel URL.
+- **Static UI hosted permanently on GitHub Pages (`docs/`):** Runs the full Moonlight Web app (`index.html`, `stream.html`, `admin.html`) natively on `https://<your-username>.github.io/<repo>/`.
+- **Automatic Backend Bridge (`docs/pc-bridge.js` + `tools/cors-proxy.js`):** Routes `/api/*` and `/host/stream/web_socket` seamlessly to your PC's Cloudflare HTTPS tunnel (`https://*.trycloudflare.com`), translating cross-origin auth sessions cleanly so iPad Safari never blocks cookies and the browser address bar stays on your GitHub Pages URL.
+- **RTX 5070 Sunshine Host (`sunshine/Sunshine/sunshine.exe`):** Hardware-encoded H.264/HEVC capture (`nvenc`) with Steam Big Picture + Desktop configured in `sunshine/config/apps.json`.
+- **Cloudflare Quick Tunnel (`tools/cloudflared.exe`):** Auto-updates `docs/live-server.json` on startup and pushes to GitHub (when `origin` is linked) so your iPad bookmark stays connected even away from home.
 
 ## Quick Start
 
-1. **Publish your GitHub Pages Portal (one-time):**
-   - Create an empty repo on GitHub (for example `pc-stream`).
+1. **Publish once to GitHub Pages:**
+   - Create an empty public repo on GitHub (e.g. `pc-stream`).
    - Double-click `Push-To-GitHub.bat` and enter your GitHub username + repo name.
-   - In the repo's GitHub **Settings -> Pages**, set **Source** to **GitHub Actions**.
-2. **Start Streaming on Your PC:**
-   - Double-click `Start-PC-GameStream.bat` (allow ViGEmBus UAC prompt on first run if you want gamepad support).
-   - First-time pairing only:
-     - Open `https://localhost:47990` on your PC to set a Sunshine username/password.
-     - Open the printed **HTTPS Stream Site** -> create your Moonlight Web login -> **Add Host `127.0.0.1`** -> enter the PIN in Sunshine (`https://localhost:47990`).
-3. **Play on iPad Safari Anywhere:**
-   - Bookmark your GitHub Pages URL (`https://<user>.github.io/<repo>/`) or tap **Share -> Add to Home Screen**.
-   - On school/strict Wi-Fi, open Moonlight Web settings inside the stream page and set **Data Transport -> WebSockets** (and `720p` if internet is slow).
+   - In GitHub **Settings -> Pages**, set **Source** to **GitHub Actions**.
+2. **Start on your PC:**
+   - Double-click `Start-PC-GameStream.bat` (accept the one-time ViGEmBus UAC prompt if you want controller support).
+   - Pair once: open `https://localhost:47990` on your PC -> open your GitHub Pages link (or `http://127.0.0.1:8080/`) -> Add Host `127.0.0.1`, Port `47989` -> enter the PIN in Sunshine.
+3. **Play on iPad Safari anywhere:**
+   - Open `https://<your-username>.github.io/<repo>/` and tap **Share -> Add to Home Screen**.
+   - On school or strict Wi-Fi, set **Data Transport -> WebSockets** in stream settings so traffic runs over HTTPS/WSS through Cloudflare.

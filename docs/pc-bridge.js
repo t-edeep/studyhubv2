@@ -369,12 +369,46 @@
   // Native <dialog> Site Settings + Live Controller Tester (works on both index.html and stream.html)
   var controllerDiagRaf = 0;
 
+  var OVERLAY_ISOLATE_EVENTS = [
+    'pointerdown',
+    'pointerup',
+    'mousedown',
+    'mouseup',
+    'touchstart',
+    'touchmove',
+    'touchend',
+    'touchcancel',
+    'wheel',
+  ];
+
+  function stopEventPropagation(ev) {
+    ev.stopPropagation();
+  }
+
+  function isolateInteractiveOverlay(el) {
+    if (!el || el.dataset && el.dataset.pcIsolated) return;
+    if (el.dataset) el.dataset.pcIsolated = '1';
+    for (var i = 0; i < OVERLAY_ISOLATE_EVENTS.length; i++) {
+      var evName = OVERLAY_ISOLATE_EVENTS[i];
+      if (evName === 'touchstart' || evName === 'touchmove' || evName === 'wheel') {
+        el.addEventListener(evName, stopEventPropagation, { passive: true });
+      } else {
+        el.addEventListener(evName, stopEventPropagation);
+      }
+    }
+  }
+
+  function isDialogActive(dlg) {
+    return Boolean(dlg && (dlg.open || (typeof dlg.hasAttribute === 'function' && dlg.hasAttribute('open'))));
+  }
+
   function ensureSiteSettingsStyles() {
     if (document.getElementById('pc-site-settings-styles')) return;
     var style = document.createElement('style');
     style.id = 'pc-site-settings-styles';
     style.textContent =
-      'dialog#pc-site-settings-dialog { margin:auto; padding:0; max-width:min(92vw, 480px); width:100%; max-height:88dvh; ' +
+      '#pc-site-settings-backdrop { position:fixed; inset:0; z-index:2147483646; background:rgba(2,6,23,0.72); backdrop-filter:blur(6px); }' +
+      'dialog#pc-site-settings-dialog { position:fixed; inset:0; margin:auto; z-index:2147483647; padding:0; max-width:min(92vw, 480px); width:100%; max-height:88dvh; height:fit-content; ' +
       'border:1px solid rgba(148,163,184,0.32); border-radius:16px; background:#0f172a; color:#f8fafc; ' +
       'box-shadow:0 24px 60px rgba(0,0,0,0.65); font:400 13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }' +
       'dialog#pc-site-settings-dialog[open] { display:flex; flex-direction:column; }' +
@@ -420,13 +454,33 @@
     ensureSiteSettingsStyles();
     var existing = document.getElementById('pc-site-settings-dialog');
     if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+    var oldBackdrop = document.getElementById('pc-site-settings-backdrop');
+    if (oldBackdrop && oldBackdrop.parentNode) oldBackdrop.parentNode.removeChild(oldBackdrop);
 
     var settings = loadSiteSettings();
     var dialog = document.createElement('dialog');
     dialog.id = 'pc-site-settings-dialog';
     dialog.setAttribute('aria-labelledby', 'pc-settings-title');
-    if ('closedBy' in HTMLDialogElement.prototype) {
+    if (typeof HTMLDialogElement !== 'undefined' && HTMLDialogElement.prototype && 'closedBy' in HTMLDialogElement.prototype) {
       dialog.setAttribute('closedby', 'any');
+    }
+
+    function cleanupFallbackBackdrop() {
+      var bd = document.getElementById('pc-site-settings-backdrop');
+      if (bd && bd.parentNode) bd.parentNode.removeChild(bd);
+    }
+
+    function closeSettingsModal() {
+      if (typeof dialog.close === 'function' && dialog.open) {
+        try {
+          dialog.close();
+          return;
+        } catch (e) {}
+      }
+      if (typeof dialog.removeAttribute === 'function') dialog.removeAttribute('open');
+      dialog.open = false;
+      cleanupFallbackBackdrop();
+      dialog.dispatchEvent(new CustomEvent('close'));
     }
 
     var videoCount = document.querySelectorAll('video.video-stream, video').length;
@@ -435,7 +489,7 @@
     dialog.innerHTML =
       '<div class="pc-dlg-head">' +
         '<h1 id="pc-settings-title">iPad &amp; Controller Site Settings</h1>' +
-        '<form method="dialog"><button type="submit" class="pc-btn-close" autofocus>Done</button></form>' +
+        '<button type="button" class="pc-btn-close" autofocus>Done</button>' +
       '</div>' +
       '<div class="pc-dlg-body">' +
         '<div class="pc-card">' +
@@ -533,7 +587,7 @@
     if (enterFsBtn) {
       enterFsBtn.addEventListener('click', function () {
         var mode = settings.fullscreenMode;
-        dialog.close();
+        closeSettingsModal();
         enterSiteFullscreen(mode);
       });
     }
@@ -542,15 +596,21 @@
     if (sendPsBtn) {
       sendPsBtn.addEventListener('click', function () {
         virtualPsPulseUntil = Date.now() + 260;
-        dialog.close();
+        closeSettingsModal();
       });
     }
 
+    var doneBtn = dialog.querySelector('.pc-btn-close');
+    if (doneBtn) {
+      doneBtn.addEventListener('click', closeSettingsModal);
+    }
+
+    isolateInteractiveOverlay(dialog);
     dialog.addEventListener('keydown', function (e) { e.stopPropagation(); });
     dialog.addEventListener('keyup', function (e) { e.stopPropagation(); });
 
     // Light dismiss polyfill for Safari where HTMLDialogElement.closedBy is unsupported
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
+    if (typeof HTMLDialogElement === 'undefined' || !HTMLDialogElement.prototype || !('closedBy' in HTMLDialogElement.prototype)) {
       var outside = function (e) {
         var r = dialog.getBoundingClientRect();
         return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
@@ -558,7 +618,7 @@
       var pressedOutside = false;
       dialog.addEventListener('pointerdown', function (e) { pressedOutside = outside(e); });
       dialog.addEventListener('pointerup', function (e) {
-        if (pressedOutside && outside(e)) dialog.close();
+        if (pressedOutside && outside(e)) closeSettingsModal();
       });
     }
 
@@ -590,7 +650,7 @@
     }
 
     function pollDiag() {
-      if (!dialog.open) return;
+      if (!isDialogActive(dialog)) return;
       var summary = dialog.querySelector('#pc-diag-summary');
       var axesEl = dialog.querySelector('#pc-diag-axes');
       if (!origGetGamepads) {
@@ -639,6 +699,7 @@
         window.cancelAnimationFrame(controllerDiagRaf);
         controllerDiagRaf = 0;
       }
+      cleanupFallbackBackdrop();
       if (dialog.parentNode) dialog.parentNode.removeChild(dialog);
       if (isStreamPage) {
         var inputEl = document.getElementById('input');
@@ -648,7 +709,22 @@
       }
     });
 
-    dialog.showModal();
+    var openedNative = false;
+    if (typeof dialog.showModal === 'function') {
+      try {
+        dialog.showModal();
+        openedNative = Boolean(dialog.open);
+      } catch (e) {}
+    }
+    if (!openedNative) {
+      var bd = document.createElement('div');
+      bd.id = 'pc-site-settings-backdrop';
+      isolateInteractiveOverlay(bd);
+      bd.addEventListener('click', closeSettingsModal);
+      document.body.insertBefore(bd, dialog);
+      dialog.setAttribute('open', '');
+      dialog.open = true;
+    }
     pollDiag();
   }
 
@@ -660,6 +736,7 @@
 
     var bar = document.createElement('div');
     bar.id = 'pc-bridge-bar';
+    isolateInteractiveOverlay(bar);
     bar.style.cssText =
       'position:fixed;right:12px;bottom:12px;z-index:99999;display:flex;align-items:center;gap:8px;' +
       'padding:8px 12px;border-radius:999px;background:rgba(15,23,42,0.92);border:1px solid rgba(148,163,184,0.28);' +
@@ -674,7 +751,10 @@
     settingsBtn.type = 'button';
     settingsBtn.textContent = 'Site Settings';
     settingsBtn.style.cssText = btnStyle;
-    settingsBtn.addEventListener('click', openSiteSettingsDialog);
+    settingsBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      openSiteSettingsDialog();
+    });
 
     if (isSameOriginHosted) {
       bar.appendChild(settingsBtn);
@@ -693,7 +773,8 @@
     editBtn.textContent = 'PC URL';
     editBtn.style.cssText = btnStyle;
 
-    editBtn.onclick = function () {
+    editBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
       var entered = window.prompt(
         'Enter your PC Cloudflare HTTPS or LAN URL (leave blank to reload live-server.json):',
         activeBackendOrigin || ''
@@ -712,7 +793,7 @@
       }
       localStorage.setItem(BACKEND_KEY, norm);
       window.location.reload();
-    };
+    });
 
     bar.appendChild(dot);
     bar.appendChild(label);
@@ -813,22 +894,17 @@
       } catch (e) {}
     }
 
-    function stopCanvasLeak(ev) {
-      ev.stopPropagation();
-    }
-
     function mountFloatingHud() {
       var hud = document.getElementById('pc-stream-hud');
       if (!hud) {
         hud = document.createElement('div');
         hud.id = 'pc-stream-hud';
+        isolateInteractiveOverlay(hud);
 
         var fsBtn = document.createElement('button');
         fsBtn.id = 'pc-hud-fs-btn';
         fsBtn.type = 'button';
         fsBtn.textContent = 'Full Screen';
-        fsBtn.addEventListener('pointerdown', stopCanvasLeak);
-        fsBtn.addEventListener('touchstart', stopCanvasLeak, { passive: true });
         fsBtn.addEventListener('click', function (e) {
           e.stopPropagation();
           if (isAnyFullscreenActive()) {
@@ -843,8 +919,6 @@
         stBtn.id = 'pc-hud-settings-btn';
         stBtn.type = 'button';
         stBtn.textContent = 'Site Settings';
-        stBtn.addEventListener('pointerdown', stopCanvasLeak);
-        stBtn.addEventListener('touchstart', stopCanvasLeak, { passive: true });
         stBtn.addEventListener('click', function (e) {
           e.stopPropagation();
           openSiteSettingsDialog();
@@ -878,7 +952,7 @@
 
     function isInteractiveControlFocused() {
       var dlg = document.getElementById('pc-site-settings-dialog');
-      if (dlg && dlg.open) return true;
+      if (isDialogActive(dlg)) return true;
       var el = document.activeElement;
       if (!el) return false;
       var tag = el.tagName;
@@ -911,12 +985,14 @@
         psBtn.id = 'pc-ps-guide-btn';
         psBtn.type = 'button';
         psBtn.textContent = 'PS / Steam Guide';
-        psBtn.onclick = function () {
+        isolateInteractiveOverlay(psBtn);
+        psBtn.addEventListener('click', function (e) {
+          e.stopPropagation();
           virtualPsPulseUntil = Date.now() + 260;
           var sidebarRoot = document.getElementById('sidebar-root');
           if (sidebarRoot) sidebarRoot.classList.remove('sidebar-show');
           setTimeout(keepFocusInGame, 30);
-        };
+        });
         parent.appendChild(psBtn);
       }
 
@@ -925,11 +1001,13 @@
         stBtn.id = 'pc-sidebar-settings-btn';
         stBtn.type = 'button';
         stBtn.textContent = 'Site Settings & Pad Tester';
-        stBtn.onclick = function () {
+        isolateInteractiveOverlay(stBtn);
+        stBtn.addEventListener('click', function (e) {
+          e.stopPropagation();
           var sidebarRoot = document.getElementById('sidebar-root');
           if (sidebarRoot) sidebarRoot.classList.remove('sidebar-show');
           openSiteSettingsDialog();
-        };
+        });
         parent.appendChild(stBtn);
       }
     }

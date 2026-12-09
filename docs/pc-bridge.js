@@ -242,7 +242,7 @@
     psCombo: 'share_options',  // 'share_options' | 'l3_r3' | 'both' | 'off'
     showFloatingHud: true,
     preventTabShortcuts: true,
-    recordControllerLogs: true,
+    recordControllerLogs: false, // Off by default for zero 60fps gameplay overhead; enable when debugging
   };
   var isStreamPage = /\/stream\.html$/i.test(window.location.pathname);
   var origGetGamepads =
@@ -250,6 +250,81 @@
       ? navigator.getGamepads.bind(navigator)
       : null;
   var virtualPsPulseUntil = 0;
+  var bypassKeyGuardUntil = 0;
+
+  var NETWORK_PRESETS = {
+    home: { label: 'Home Wi-Fi', detail: '1080p • 60 FPS • 15 Mbps', videoSize: '1080p', width: 1920, height: 1080, fps: 60, bitrate: 15000 },
+    outside: { label: 'Outside / Hotspot', detail: '720p • 60 FPS • 6 Mbps', videoSize: '720p', width: 1280, height: 720, fps: 60, bitrate: 6000 },
+    slow: { label: 'Slow Wi-Fi', detail: '720p • 30 FPS • 3 Mbps', videoSize: '720p', width: 1280, height: 720, fps: 30, bitrate: 3000 },
+  };
+
+  function readMlSettings() {
+    try {
+      var raw = localStorage.getItem(ML_SETTINGS_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function detectNetworkPreset() {
+    var ml = readMlSettings();
+    var br = Number(ml.bitrate || 10000);
+    var fps = Number(ml.fps || 60);
+    var sz = ml.videoSize || 'custom';
+    if (br >= 12000 && fps >= 60 && (sz === '1080p' || (ml.videoSizeCustom && ml.videoSizeCustom.height >= 1080))) return 'home';
+    if (br <= 3500 || fps <= 30) return 'slow';
+    if (br >= 5000 && br <= 8000 && sz === '720p') return 'outside';
+    return 'custom';
+  }
+
+  function applyNetworkPreset(presetId) {
+    var preset = NETWORK_PRESETS[presetId];
+    if (!preset) return;
+    try {
+      var ml = readMlSettings();
+      if (!ml || typeof ml !== 'object') ml = {};
+      ml.videoSize = preset.videoSize;
+      ml.videoSizeCustom = { width: preset.width, height: preset.height };
+      ml.fps = preset.fps;
+      ml.bitrate = preset.bitrate;
+      ml.videoCodec = 'h264';
+      ml.dataTransport = 'auto';
+      localStorage.setItem(ML_SETTINGS_KEY, JSON.stringify(ml));
+    } catch (e) {}
+  }
+
+  var PC_SHORTCUTS = [
+    { id: 'esc', label: 'Esc', code: 'Escape', key: 'Escape' },
+    { id: 'enter', label: 'Enter', code: 'Enter', key: 'Enter' },
+    { id: 'alttab', label: 'Alt+Tab', code: 'Tab', key: 'Tab', altKey: true },
+    { id: 'wind', label: 'Win+D', code: 'KeyD', key: 'd', metaKey: true },
+  ];
+
+  function dispatchPcShortcut(sc) {
+    var target = document.getElementById('input') || document;
+    bypassKeyGuardUntil = Date.now() + 220;
+    try {
+      if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+    } catch (e) {}
+    var init = {
+      key: sc.key,
+      code: sc.code,
+      altKey: Boolean(sc.altKey),
+      ctrlKey: Boolean(sc.ctrlKey),
+      metaKey: Boolean(sc.metaKey),
+      shiftKey: Boolean(sc.shiftKey),
+      bubbles: true,
+      cancelable: true,
+    };
+    try {
+      target.dispatchEvent(new KeyboardEvent('keydown', init));
+      setTimeout(function () {
+        bypassKeyGuardUntil = Date.now() + 120;
+        try { target.dispatchEvent(new KeyboardEvent('keyup', init)); } catch (e) {}
+      }, 65);
+    } catch (e) {}
+  }
 
   var PAD_BTN_NAMES = [
     'Cross/A', 'Circle/B', 'Square/X', 'Triangle/Y',
@@ -493,42 +568,68 @@
     var style = document.createElement('style');
     style.id = 'pc-site-settings-styles';
     style.textContent =
-      '#pc-site-settings-backdrop { position:fixed; inset:0; z-index:2147483646; background:rgba(2,6,23,0.72); backdrop-filter:blur(6px); }' +
-      'dialog#pc-site-settings-dialog { position:fixed; inset:0; margin:auto; z-index:2147483647; padding:0; max-width:min(92vw, 480px); width:100%; max-height:88dvh; height:fit-content; ' +
-      'border:1px solid rgba(148,163,184,0.32); border-radius:16px; background:#0f172a; color:#f8fafc; ' +
-      'box-shadow:0 24px 60px rgba(0,0,0,0.65); font:400 13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }' +
+      /* Dark Liquid Glass Portal Theme (active on index.html menus only; never blurs 60fps video during stream) */
+      'html:not(.stream) { background:#040710 radial-gradient(120% 80% at 18% 0%, rgba(56,189,248,0.16), transparent 52%), radial-gradient(90% 70% at 88% 12%, rgba(99,102,241,0.15), transparent 55%) fixed !important; color-scheme:dark; }' +
+      'html:not(.stream) body { background:transparent !important; color:#f1f5f9; font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",Roboto,sans-serif; }' +
+      'html:not(.stream) .top-line { background:linear-gradient(180deg, rgba(15,23,42,0.72), rgba(9,13,25,0.62)) !important; border-bottom:1px solid rgba(255,255,255,0.12) !important; box-shadow:inset 0 1px 0 rgba(255,255,255,0.14), 0 8px 30px rgba(0,0,0,0.45) !important; -webkit-backdrop-filter:blur(14px) saturate(135%); backdrop-filter:blur(14px) saturate(135%); }' +
+      'html:not(.stream) .host-element, html:not(.stream) .app-element, html:not(.stream) .settings, html:not(.stream) .modal-content, html:not(.stream) .context-menu-list {' +
+      '  background:linear-gradient(155deg, rgba(255,255,255,0.09), rgba(15,23,42,0.68) 42%, rgba(6,10,20,0.84)) !important;' +
+      '  border:1px solid rgba(255,255,255,0.14) !important;' +
+      '  box-shadow:inset 0 1px 0 rgba(255,255,255,0.18), 0 14px 34px rgba(0,0,0,0.5) !important;' +
+      '  border-radius:16px !important;' +
+      '  -webkit-backdrop-filter:blur(14px) saturate(130%); backdrop-filter:blur(14px) saturate(130%);' +
+      '}' +
+      'html:not(.stream) button, html:not(.stream) select, html:not(.stream) input[type="text"], html:not(.stream) input[type="password"], html:not(.stream) input[type="number"] {' +
+      '  background:linear-gradient(180deg, rgba(255,255,255,0.11), rgba(15,23,42,0.78)) !important;' +
+      '  border:1px solid rgba(255,255,255,0.18) !important; color:#f8fafc !important; border-radius:10px !important;' +
+      '  box-shadow:inset 0 1px 0 rgba(255,255,255,0.16) !important;' +
+      '}' +
+      'html:not(.stream) button:active { opacity:0.85; }' +
+      /* Strip costly GPU backdrop-filter over active 60fps stream video on iPad Safari */
+      'html.stream .toast, html.stream .video-stats, html.stream .sidebar-background, html.stream .modal-background, html.stream .modal-content { -webkit-backdrop-filter:none !important; backdrop-filter:none !important; }' +
+      'html.stream .sidebar-background, html.stream .modal-content { background:linear-gradient(160deg, rgba(30,41,59,0.92), rgba(7,11,22,0.96)) !important; border:1px solid rgba(255,255,255,0.16) !important; box-shadow:inset 0 1px 0 rgba(255,255,255,0.18), 0 16px 40px rgba(0,0,0,0.65) !important; }' +
+      /* Pure-CSS Dark Liquid Glass for Site Settings Modal & Top-Right Stream Pills (zero live video blur cost) */
+      '#pc-site-settings-backdrop { position:fixed; inset:0; z-index:2147483646; background:rgba(2,6,23,0.78); }' +
+      'dialog#pc-site-settings-dialog { position:fixed; inset:0; margin:auto; z-index:2147483647; padding:0; max-width:min(92vw, 490px); width:100%; max-height:88dvh; height:fit-content; ' +
+      'border:1px solid rgba(255,255,255,0.18); border-radius:18px; color:#f8fafc; ' +
+      'background:linear-gradient(155deg, rgba(255,255,255,0.11) 0%, rgba(17,24,39,0.94) 26%, rgba(6,10,20,0.98) 100%); ' +
+      'box-shadow:inset 0 1px 0 rgba(255,255,255,0.22), 0 24px 64px rgba(0,0,0,0.75); font:400 13px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",Roboto,sans-serif; }' +
       'dialog#pc-site-settings-dialog[open] { display:flex; flex-direction:column; }' +
       'dialog#pc-site-settings-dialog:modal { overscroll-behavior:contain; }' +
-      'dialog#pc-site-settings-dialog::backdrop { background:rgba(2,6,23,0.72); backdrop-filter:blur(6px); overflow:hidden; overscroll-behavior:contain; }' +
-      '#pc-site-settings-dialog .pc-dlg-head { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 16px; border-bottom:1px solid rgba(148,163,184,0.18); }' +
+      'dialog#pc-site-settings-dialog::backdrop { background:rgba(2,6,23,0.78); overflow:hidden; overscroll-behavior:contain; }' +
+      '#pc-site-settings-dialog .pc-dlg-head { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 16px; border-bottom:1px solid rgba(255,255,255,0.1); }' +
       '#pc-site-settings-dialog .pc-dlg-head h1 { margin:0; font-size:16px; font-weight:700; color:#f8fafc; }' +
-      '#pc-site-settings-dialog .pc-dlg-body { padding:14px 16px; overflow:auto; display:flex; flex-direction:column; gap:14px; }' +
-      '#pc-site-settings-dialog .pc-card { background:rgba(30,41,59,0.72); border:1px solid rgba(148,163,184,0.2); border-radius:12px; padding:12px; display:flex; flex-direction:column; gap:8px; }' +
+      '#pc-site-settings-dialog .pc-dlg-body { padding:14px 16px; overflow:auto; display:flex; flex-direction:column; gap:12px; }' +
+      '#pc-site-settings-dialog .pc-card { background:linear-gradient(160deg, rgba(255,255,255,0.07), rgba(15,23,42,0.72)); border:1px solid rgba(255,255,255,0.12); box-shadow:inset 0 1px 0 rgba(255,255,255,0.12); border-radius:14px; padding:12px; display:flex; flex-direction:column; gap:8px; }' +
       '#pc-site-settings-dialog .pc-card-title { font-size:13px; font-weight:700; color:#e2e8f0; }' +
-      '#pc-site-settings-dialog .pc-opt { display:flex; align-items:flex-start; gap:9px; padding:8px 10px; border-radius:9px; border:1px solid rgba(148,163,184,0.18); background:rgba(15,23,42,0.55); cursor:pointer; }' +
+      '#pc-site-settings-dialog .pc-opt { display:flex; align-items:flex-start; gap:9px; padding:8px 10px; border-radius:10px; border:1px solid rgba(255,255,255,0.12); background:rgba(6,10,20,0.62); cursor:pointer; }' +
       '#pc-site-settings-dialog .pc-opt strong { display:block; color:#f1f5f9; font-size:12.5px; }' +
       '#pc-site-settings-dialog .pc-opt small { display:block; color:#94a3b8; font-size:11px; margin-top:2px; }' +
-      '#pc-site-settings-dialog .pc-row { display:flex; align-items:center; justify-content:space-between; gap:10px; }' +
+      '#pc-site-settings-dialog .pc-row { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }' +
+      '#pc-site-settings-dialog .pc-preset-grid, #pc-site-settings-dialog .pc-key-grid { display:flex; flex-wrap:wrap; gap:6px; }' +
       '#pc-site-settings-dialog select, #pc-site-settings-dialog button { font:inherit; }' +
-      '#pc-site-settings-dialog select { background:#020617; color:#f8fafc; border:1px solid rgba(148,163,184,0.35); border-radius:8px; padding:6px 8px; }' +
-      '#pc-site-settings-dialog .pc-btn { background:rgba(56,189,248,0.2); border:1px solid rgba(56,189,248,0.45); color:#e0f2fe; border-radius:8px; padding:7px 11px; font-weight:600; cursor:pointer; }' +
-      '#pc-site-settings-dialog .pc-btn-close { background:rgba(148,163,184,0.16); border:1px solid rgba(148,163,184,0.35); color:#f8fafc; border-radius:8px; padding:6px 12px; font-weight:600; cursor:pointer; }' +
+      '#pc-site-settings-dialog select { background:#050914; color:#f8fafc; border:1px solid rgba(255,255,255,0.2); border-radius:9px; padding:6px 8px; }' +
+      '#pc-site-settings-dialog .pc-btn { background:linear-gradient(180deg, rgba(56,189,248,0.28), rgba(14,165,233,0.18)); border:1px solid rgba(56,189,248,0.48); box-shadow:inset 0 1px 0 rgba(255,255,255,0.22); color:#e0f2fe; border-radius:9px; padding:7px 11px; font-weight:600; cursor:pointer; }' +
+      '#pc-site-settings-dialog .pc-btn.pc-active { background:linear-gradient(180deg, rgba(34,197,94,0.32), rgba(22,163,74,0.22)); border-color:rgba(74,222,128,0.65); color:#dcfce7; }' +
+      '#pc-site-settings-dialog .pc-btn-close { background:rgba(255,255,255,0.09); border:1px solid rgba(255,255,255,0.2); box-shadow:inset 0 1px 0 rgba(255,255,255,0.14); color:#f8fafc; border-radius:9px; padding:6px 12px; font-weight:600; cursor:pointer; }' +
       '#pc-site-settings-dialog .pc-diag-grid { display:flex; flex-wrap:wrap; gap:6px; }' +
-      '#pc-site-settings-dialog .pc-pad-chip { padding:4px 8px; border-radius:7px; font-size:11px; font-weight:600; background:rgba(15,23,42,0.8); border:1px solid rgba(148,163,184,0.25); color:#94a3b8; }' +
-      '#pc-site-settings-dialog .pc-pad-chip.active { background:rgba(34,197,94,0.25); border-color:#22c55e; color:#dcfce7; }' +
-      '#pc-log-view { margin:0; padding:8px; max-height:150px; overflow:auto; border-radius:8px; background:#020617; ' +
-      'border:1px solid rgba(148,163,184,0.22); color:#cbd5e1; font:11px/1.38 ui-monospace,SFMono-Regular,Menlo,monospace; ' +
+      '#pc-site-settings-dialog .pc-pad-chip { padding:4px 8px; border-radius:7px; font-size:11px; font-weight:600; background:rgba(6,10,20,0.8); border:1px solid rgba(255,255,255,0.14); color:#94a3b8; }' +
+      '#pc-site-settings-dialog .pc-pad-chip.active { background:rgba(34,197,94,0.28); border-color:#22c55e; color:#dcfce7; }' +
+      '#pc-log-view { margin:0; padding:8px; max-height:150px; overflow:auto; border-radius:9px; background:#030610; ' +
+      'border:1px solid rgba(255,255,255,0.12); color:#cbd5e1; font:11px/1.38 ui-monospace,SFMono-Regular,Menlo,monospace; ' +
       'white-space:pre-wrap; word-break:break-word; -webkit-user-select:text; user-select:text; }' +
-      '#pc-stream-hud { position:fixed; top:10px; right:10px; z-index:99997; display:flex; align-items:center; gap:6px; }' +
-      '#pc-stream-hud button { padding:7px 11px; border-radius:999px; background:rgba(15,23,42,0.78); border:1px solid rgba(148,163,184,0.36); color:#f8fafc; ' +
-      'font:600 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; backdrop-filter:blur(8px); cursor:pointer; touch-action:manipulation; }' +
-      '#pc-stream-hud button.pc-mode-collapsed { border-color:rgba(34,197,94,0.65); color:#bbf7d0; }' +
+      '#pc-stream-hud { position:fixed; top:10px; right:10px; z-index:99997; display:flex; align-items:center; gap:6px; opacity:1; }' +
+      '@media (prefers-reduced-motion: no-preference) { #pc-stream-hud { transition:opacity 0.25s ease; } }' +
+      '#pc-stream-hud.pc-hud-idle { opacity:0.15; }' +
+      '#pc-stream-hud button { padding:7px 11px; border-radius:999px; background:linear-gradient(155deg, rgba(255,255,255,0.14), rgba(15,23,42,0.82) 55%, rgba(4,7,16,0.92)); border:1px solid rgba(255,255,255,0.22); box-shadow:inset 0 1px 0 rgba(255,255,255,0.22), 0 6px 18px rgba(0,0,0,0.45); color:#f8fafc; ' +
+      'font:600 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; cursor:pointer; touch-action:manipulation; }' +
+      '#pc-stream-hud button.pc-mode-collapsed { border-color:rgba(74,222,128,0.65); color:#bbf7d0; }' +
       'html.stream.pc-scroll-mode, html.stream.pc-scroll-mode body { height:auto !important; min-height:185vh !important; width:100vw !important; overflow-y:auto !important; overflow-x:hidden !important; touch-action:pan-y !important; -webkit-overflow-scrolling:touch; overscroll-behavior:none !important; -webkit-user-select:none; user-select:none; }' +
       'html.stream:not(.pc-scroll-mode), html.stream:not(.pc-scroll-mode) body { height:100dvh !important; width:100vw !important; overflow:hidden !important; touch-action:none !important; overscroll-behavior:none !important; -webkit-user-select:none; user-select:none; }' +
       'html.stream #input { position:fixed !important; inset:0 !important; width:100vw !important; height:100dvh !important; z-index:0; }' +
       '#pc-scroll-spacer { display:none; width:1px; height:85vh; pointer-events:none; opacity:0; }' +
       'html.pc-scroll-mode #pc-scroll-spacer { display:block; }' +
-      '#pc-ps-guide-btn, #pc-sidebar-settings-btn { width:100%; margin-top:6px; padding:8px 10px; border-radius:6px; border:1px solid rgba(56,189,248,0.45); background:rgba(14,165,233,0.22); color:#e0f2fe; font-weight:600; cursor:pointer; }';
+      '#pc-ps-guide-btn, #pc-sidebar-settings-btn, .pc-sidebar-key-btn { width:100%; margin-top:6px; padding:8px 10px; border-radius:8px; border:1px solid rgba(56,189,248,0.45); background:linear-gradient(180deg, rgba(56,189,248,0.24), rgba(14,165,233,0.16)); box-shadow:inset 0 1px 0 rgba(255,255,255,0.18); color:#e0f2fe; font-weight:600; cursor:pointer; }';
     document.head.appendChild(style);
   }
 
@@ -582,7 +683,27 @@
       '</div>' +
       '<div class="pc-dlg-body">' +
         '<div class="pc-card">' +
-          '<div class="pc-card-title">1. Safari Compact Scroll Mode</div>' +
+          '<div class="pc-card-title">1. Network Quality Preset (Applies on Stream Start)</div>' +
+          '<div class="pc-preset-grid" id="pc-preset-grid">' +
+            '<button type="button" class="pc-btn" data-preset="home">Home Wi-Fi (1080p 15M)</button>' +
+            '<button type="button" class="pc-btn" data-preset="outside">Outside (720p 6M)</button>' +
+            '<button type="button" class="pc-btn" data-preset="slow">Slow Wi-Fi (720p 3M)</button>' +
+          '</div>' +
+          '<small id="pc-preset-status" style="color:#94a3b8"></small>' +
+        '</div>' +
+        (isStreamPage ?
+        '<div class="pc-card">' +
+          '<div class="pc-card-title">2. Quick PC Shortcuts</div>' +
+          '<div class="pc-key-grid" id="pc-shortcut-grid">' +
+            '<button type="button" class="pc-btn" data-pc-key="esc">Esc</button>' +
+            '<button type="button" class="pc-btn" data-pc-key="enter">Enter</button>' +
+            '<button type="button" class="pc-btn" data-pc-key="alttab">Alt+Tab</button>' +
+            '<button type="button" class="pc-btn" data-pc-key="wind">Win+D</button>' +
+            '<button type="button" id="pc-dlg-send-ps" class="pc-btn">PS / Guide</button>' +
+          '</div>' +
+        '</div>' : '') +
+        '<div class="pc-card">' +
+          '<div class="pc-card-title">' + (isStreamPage ? '3' : '2') + '. Safari Compact Scroll Mode</div>' +
           '<label class="pc-opt">' +
             '<input type="radio" name="pc-scroll-mode" value="scroll">' +
             '<span><strong>Allow Page Scroll to Hide Safari Tabs (Recommended)</strong>' +
@@ -596,7 +717,7 @@
           '<small id="pc-scroll-status" style="color:#94a3b8"></small>' +
         '</div>' +
         '<div class="pc-card">' +
-          '<div class="pc-card-title">2. Controller &amp; Safari Protection</div>' +
+          '<div class="pc-card-title">' + (isStreamPage ? '4' : '3') + '. Controller &amp; Safari Protection</div>' +
           '<div class="pc-row">' +
             '<label for="pc-ps-combo"><strong>PS / Guide Button Combo</strong></label>' +
             '<select id="pc-ps-combo">' +
@@ -614,18 +735,14 @@
             '<span><strong>Block Safari Tab Shortcuts &amp; Lock Input Focus</strong></span>' +
             '<input type="checkbox" id="pc-focus-lock-toggle">' +
           '</label>' +
-          (isStreamPage ? '<div class="pc-row"><span style="color:#94a3b8;font-size:11px">Stuck menu? Send Guide directly:</span><button type="button" id="pc-dlg-send-ps" class="pc-btn">Send PS / Guide</button></div>' : '') +
         '</div>' +
         '<div class="pc-card">' +
-          '<div class="pc-card-title">3. Live Controller Diagnostic (Tests iPadOS vs Site)</div>' +
+          '<div class="pc-card-title">' + (isStreamPage ? '5' : '4') + '. Live Controller Diagnostic &amp; Logs (Debug Only)</div>' +
           '<div id="pc-diag-summary" style="font-size:11.5px;color:#cbd5e1">Press any controller button so Safari wakes the gamepad...</div>' +
           '<div class="pc-diag-grid" id="pc-diag-chips"></div>' +
           '<div id="pc-diag-axes" style="font-size:11px;color:#94a3b8"></div>' +
-        '</div>' +
-        '<div class="pc-card">' +
-          '<div class="pc-card-title">4. Active Controller &amp; Focus Logs</div>' +
           '<label class="pc-row" style="cursor:pointer">' +
-            '<span><strong>Record Controller, Key &amp; Tab-Focus Events</strong></span>' +
+            '<span><strong>Record Controller &amp; Focus Logs (Off = Best Performance)</strong></span>' +
             '<input type="checkbox" id="pc-log-record-toggle">' +
           '</label>' +
           '<div class="pc-row">' +
@@ -640,6 +757,47 @@
       '</div>';
 
     document.body.appendChild(dialog);
+
+    // Wire Network Quality Presets
+    var presetBtns = dialog.querySelectorAll('[data-preset]');
+    function refreshPresetUi() {
+      var activeId = detectNetworkPreset();
+      var ml = readMlSettings();
+      for (var pIdx = 0; pIdx < presetBtns.length; pIdx++) {
+        var b = presetBtns[pIdx];
+        b.classList.toggle('pc-active', b.getAttribute('data-preset') === activeId);
+      }
+      var ps = dialog.querySelector('#pc-preset-status');
+      if (ps) {
+        var curMbps = ((Number(ml.bitrate || 10000)) / 1000).toFixed(1).replace(/\.0$/, '');
+        var curRes = ml.videoSize === 'custom' && ml.videoSizeCustom
+          ? (ml.videoSizeCustom.width + 'x' + ml.videoSizeCustom.height)
+          : (ml.videoSize || '1080p');
+        ps.textContent = 'Current stream profile: ' + curRes + ' • ' + (ml.fps || 60) + ' FPS • ' + curMbps + ' Mbps';
+      }
+    }
+    for (var pIdx = 0; pIdx < presetBtns.length; pIdx++) {
+      presetBtns[pIdx].addEventListener('click', function () {
+        applyNetworkPreset(this.getAttribute('data-preset'));
+        refreshPresetUi();
+      });
+    }
+    refreshPresetUi();
+
+    // Wire Quick PC Shortcut buttons (stream.html)
+    var keyBtns = dialog.querySelectorAll('[data-pc-key]');
+    for (var kIdx = 0; kIdx < keyBtns.length; kIdx++) {
+      keyBtns[kIdx].addEventListener('click', function () {
+        var id = this.getAttribute('data-pc-key');
+        for (var sIdx = 0; sIdx < PC_SHORTCUTS.length; sIdx++) {
+          if (PC_SHORTCUTS[sIdx].id === id) {
+            closeSettingsModal();
+            dispatchPcShortcut(PC_SHORTCUTS[sIdx]);
+            break;
+          }
+        }
+      });
+    }
 
     // Initialize control values
     var radios = dialog.querySelectorAll('input[name="pc-scroll-mode"]');
@@ -894,15 +1052,16 @@
     if (isStreamPage) {
       return;
     }
+    ensureSiteSettingsStyles();
 
     var bar = document.createElement('div');
     bar.id = 'pc-bridge-bar';
     isolateInteractiveOverlay(bar);
     bar.style.cssText =
       'position:fixed;right:12px;bottom:12px;z-index:99999;display:flex;align-items:center;gap:8px;' +
-      'padding:8px 12px;border-radius:999px;background:rgba(15,23,42,0.92);border:1px solid rgba(148,163,184,0.28);' +
+      'padding:8px 12px;border-radius:999px;background:linear-gradient(155deg,rgba(255,255,255,0.12),rgba(15,23,42,0.88) 45%,rgba(5,9,20,0.94));border:1px solid rgba(255,255,255,0.18);' +
       'color:#f8fafc;font:500 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;' +
-      'backdrop-filter:blur(10px);box-shadow:0 8px 28px rgba(0,0,0,0.45);';
+      'backdrop-filter:blur(12px);box-shadow:inset 0 1px 0 rgba(255,255,255,0.2),0 10px 30px rgba(0,0,0,0.5);';
 
     var btnStyle =
       'background:rgba(56,189,248,0.18);border:1px solid rgba(56,189,248,0.4);color:#7dd3fc;' +
@@ -1106,6 +1265,18 @@
     window.addEventListener('touchend', allowNativeSafariScrollCapture, { capture: true, passive: true });
     window.addEventListener('touchcancel', allowNativeSafariScrollCapture, { capture: true, passive: true });
 
+    var hudIdleTimer = 0;
+    function wakeFloatingHud() {
+      var hud = document.getElementById('pc-stream-hud');
+      if (!hud) return;
+      hud.classList.remove('pc-hud-idle');
+      if (hudIdleTimer) clearTimeout(hudIdleTimer);
+      hudIdleTimer = setTimeout(function () {
+        var h = document.getElementById('pc-stream-hud');
+        if (h && !isInteractiveControlFocused()) h.classList.add('pc-hud-idle');
+      }, 4000);
+    }
+
     function mountFloatingHud() {
       ensureScrollSpacer();
       var hud = document.getElementById('pc-stream-hud');
@@ -1120,6 +1291,7 @@
         scrollBtn.textContent = 'Swipe ↑ Hide Tabs';
         scrollBtn.addEventListener('click', function (e) {
           e.stopPropagation();
+          wakeFloatingHud();
           var next = loadSiteSettings();
           next.safariScrollMode = !next.safariScrollMode;
           saveSiteSettings(next);
@@ -1133,12 +1305,14 @@
         stBtn.textContent = 'Site Settings';
         stBtn.addEventListener('click', function (e) {
           e.stopPropagation();
+          wakeFloatingHud();
           openSiteSettingsDialog();
         });
 
         hud.appendChild(scrollBtn);
         hud.appendChild(stBtn);
         document.body.appendChild(hud);
+        wakeFloatingHud();
       }
       refreshHudState();
     }
@@ -1215,7 +1389,7 @@
         var stBtn = document.createElement('button');
         stBtn.id = 'pc-sidebar-settings-btn';
         stBtn.type = 'button';
-        stBtn.textContent = 'Site Settings & Pad Tester';
+        stBtn.textContent = 'Site Settings & Presets';
         isolateInteractiveOverlay(stBtn);
         stBtn.addEventListener('click', function (e) {
           e.stopPropagation();
@@ -1224,14 +1398,29 @@
           openSiteSettingsDialog();
         });
         parent.appendChild(stBtn);
+
+        for (var kIdx = 0; kIdx < PC_SHORTCUTS.length; kIdx++) {
+          (function (sc) {
+            var kb = document.createElement('button');
+            kb.className = 'pc-sidebar-key-btn';
+            kb.type = 'button';
+            kb.textContent = 'Key: ' + sc.label;
+            isolateInteractiveOverlay(kb);
+            kb.addEventListener('click', function (e) {
+              e.stopPropagation();
+              var sidebarRoot = document.getElementById('sidebar-root');
+              if (sidebarRoot) sidebarRoot.classList.remove('sidebar-show');
+              dispatchPcShortcut(sc);
+            });
+            parent.appendChild(kb);
+          })(PC_SHORTCUTS[kIdx]);
+        }
       }
     }
 
     function keepFocusInGame() {
       syncSidebarTabIndex();
-      injectSidebarHelpers();
-      mountFloatingHud();
-      if (!loadSiteSettings().preventTabShortcuts) return;
+      if (!cachedSiteSettings.preventTabShortcuts) return;
       if (isInteractiveControlFocused()) return;
       var inputEl = document.getElementById('input');
       if (inputEl && document.activeElement !== inputEl) {
@@ -1241,11 +1430,12 @@
       }
     }
 
-    // Prevent browser tab switching / back shortcuts when streaming
+    // Prevent browser tab switching / back shortcuts when streaming (allowing our own Quick PC Shortcuts)
     window.addEventListener(
       'keydown',
       function (e) {
-        if (!loadSiteSettings().preventTabShortcuts || isInteractiveControlFocused()) return;
+        if (Date.now() < bypassKeyGuardUntil) return;
+        if (!cachedSiteSettings.preventTabShortcuts || isInteractiveControlFocused()) return;
         if (
           e.key === 'Tab' ||
           ((e.metaKey || e.ctrlKey) && (e.key === '[' || e.key === ']' || e.key === 'Tab' || e.key === 'w')) ||
@@ -1260,10 +1450,26 @@
       true
     );
 
-    // Return focus to game canvas immediately after tapping buttons (do not reset scrollY)
+    // Event-driven focus & HUD maintenance (zero polling interval during 60fps gameplay)
+    var inputElInit = document.getElementById('input');
+    if (inputElInit) {
+      inputElInit.addEventListener('blur', function () {
+        setTimeout(keepFocusInGame, 40);
+      });
+    }
+    var sidebarBtnEl = document.getElementById('sidebar-button');
+    if (sidebarBtnEl) {
+      sidebarBtnEl.addEventListener('click', function () {
+        setTimeout(function () {
+          injectSidebarHelpers();
+          syncSidebarTabIndex();
+        }, 20);
+      });
+    }
     document.addEventListener(
       'pointerup',
       function () {
+        wakeFloatingHud();
         if (isInteractiveControlFocused()) return;
         setTimeout(keepFocusInGame, 50);
       },
@@ -1271,7 +1477,6 @@
     );
 
     window.addEventListener('gamepadconnected', keepFocusInGame);
-    setInterval(keepFocusInGame, 800);
     syncSidebarTabIndex();
     injectSidebarHelpers();
     mountFloatingHud();

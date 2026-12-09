@@ -1,5 +1,6 @@
 (function () {
   var BACKEND_KEY = 'pc_stream_backend_url';
+  var BACKEND_MANUAL_KEY = 'pc_stream_backend_manual';
   var SESSION_KEY = 'pc_stream_ml_session';
 
   var basePath = (window.location.pathname || '/').replace(/\/(?:index\.html|stream\.html|admin\.html)?$/, '');
@@ -13,11 +14,14 @@
   }
 
   // Capture ?backend=https://... if opened via magic link, clean URL without leaving site
+  var hasQueryBackend = false;
   try {
     var search = new URLSearchParams(window.location.search);
     var fromQuery = normalizeOrigin(search.get('backend') || search.get('server') || '');
     if (fromQuery) {
+      hasQueryBackend = true;
       localStorage.setItem(BACKEND_KEY, fromQuery);
+      localStorage.setItem(BACKEND_MANUAL_KEY, '1');
       search.delete('backend');
       search.delete('server');
       var nextQs = search.toString();
@@ -27,17 +31,39 @@
   } catch (e) {}
 
   var activeBackendOrigin = normalizeOrigin(localStorage.getItem(BACKEND_KEY) || '');
+  var isManualBackend = hasQueryBackend || (function () {
+    try { return localStorage.getItem(BACKEND_MANUAL_KEY) === '1'; } catch (e) { return false; }
+  })();
   var isSameOriginHosted = /^(127\.0\.0\.1|localhost|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(window.location.hostname) ||
     window.location.hostname.endsWith('.trycloudflare.com');
 
   var originalFetch = window.fetch.bind(window);
   var OriginalWebSocket = window.WebSocket;
 
-  function resolveLiveJson() {
-    if (isSameOriginHosted) {
-      activeBackendOrigin = window.location.origin;
-      return Promise.resolve(activeBackendOrigin);
-    }
+  function probeBackendAlive(origin) {
+    if (!origin) return Promise.resolve(false);
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 2500) : null;
+    var headers = {};
+    try {
+      var s = localStorage.getItem(SESSION_KEY);
+      if (s) headers['X-Ml-Session'] = s;
+    } catch (e) {}
+    return originalFetch(origin + '/api/user', {
+      headers: headers,
+      signal: ctrl ? ctrl.signal : undefined,
+    })
+      .then(function (r) {
+        if (timer) clearTimeout(timer);
+        return r.status === 200 || r.status === 401 || r.status === 403;
+      })
+      .catch(function () {
+        if (timer) clearTimeout(timer);
+        return false;
+      });
+  }
+
+  function fetchLiveJsonUrl() {
     var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 2500) : null;
     return originalFetch('./live-server.json?t=' + Date.now(), {
@@ -46,23 +72,61 @@
     })
       .then(function (res) {
         if (timer) clearTimeout(timer);
-        if (!res.ok) return activeBackendOrigin;
+        if (!res.ok) return '';
         return res.json();
       })
       .then(function (data) {
-        if (data && data.tunnelUrl) {
-          var liveUrl = normalizeOrigin(data.tunnelUrl);
-          if (liveUrl) {
-            activeBackendOrigin = liveUrl;
-            localStorage.setItem(BACKEND_KEY, liveUrl);
-          }
-        }
-        return activeBackendOrigin;
+        return data && data.tunnelUrl ? normalizeOrigin(data.tunnelUrl) : '';
       })
       .catch(function () {
         if (timer) clearTimeout(timer);
+        return '';
+      });
+  }
+
+  function resolveLiveJson() {
+    if (isSameOriginHosted) {
+      activeBackendOrigin = window.location.origin;
+      return Promise.resolve(activeBackendOrigin);
+    }
+    if (hasQueryBackend && activeBackendOrigin) {
+      return Promise.resolve(activeBackendOrigin);
+    }
+    if (isManualBackend && activeBackendOrigin) {
+      return probeBackendAlive(activeBackendOrigin).then(function (alive) {
+        if (alive) return activeBackendOrigin;
+        return fetchLiveJsonUrl().then(function (liveUrl) {
+          if (!liveUrl || liveUrl === activeBackendOrigin) return activeBackendOrigin;
+          return probeBackendAlive(liveUrl).then(function (liveAlive) {
+            if (liveAlive) {
+              activeBackendOrigin = liveUrl;
+              try {
+                localStorage.setItem(BACKEND_KEY, liveUrl);
+                localStorage.removeItem(BACKEND_MANUAL_KEY);
+              } catch (e) {}
+            }
+            return activeBackendOrigin;
+          });
+        });
+      });
+    }
+    return fetchLiveJsonUrl().then(function (liveUrl) {
+      if (!liveUrl) return activeBackendOrigin;
+      if (!activeBackendOrigin || liveUrl === activeBackendOrigin) {
+        activeBackendOrigin = liveUrl;
+        try { localStorage.setItem(BACKEND_KEY, liveUrl); } catch (e) {}
+        return activeBackendOrigin;
+      }
+      return Promise.all([probeBackendAlive(liveUrl), probeBackendAlive(activeBackendOrigin)]).then(function (res) {
+        var liveAlive = res[0];
+        var savedAlive = res[1];
+        if (liveAlive || !savedAlive) {
+          activeBackendOrigin = liveUrl;
+          try { localStorage.setItem(BACKEND_KEY, liveUrl); } catch (e) {}
+        }
         return activeBackendOrigin;
       });
+    });
   }
 
   var backendReadyPromise = resolveLiveJson();
@@ -880,6 +944,7 @@
       var norm = normalizeOrigin(entered);
       if (entered.trim() === '') {
         localStorage.removeItem(BACKEND_KEY);
+        localStorage.removeItem(BACKEND_MANUAL_KEY);
         activeBackendOrigin = '';
         window.location.reload();
         return;
@@ -889,6 +954,7 @@
         return;
       }
       localStorage.setItem(BACKEND_KEY, norm);
+      localStorage.setItem(BACKEND_MANUAL_KEY, '1');
       window.location.reload();
     });
 
